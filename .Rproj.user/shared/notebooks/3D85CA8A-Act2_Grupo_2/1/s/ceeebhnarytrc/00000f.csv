@@ -1,0 +1,8 @@
+"0","inicios_raw <- read_csv(file.path(dir_datos, ""inicios_tcp.csv""),"
+"0","                        col_types = cols(.default = col_character()))"
+"0",""
+"0","inventario <- read_csv(file.path(dir_datos, ""inventario.csv""),"
+"0","                       col_types = cols(.default = col_character()))"
+"0",""
+"0","autorizaciones_raw <- read_csv(file.path(dir_datos, ""autorizaciones.csv""),"
+"0","                               col_types = cols(.default = col_character()))"

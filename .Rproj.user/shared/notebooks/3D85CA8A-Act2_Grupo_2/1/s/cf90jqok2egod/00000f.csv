@@ -1,0 +1,7 @@
+"0","ips_origen  <- unique(inicios$ip_origen)"
+"0","ips_destino <- unique(inicios$ip_destino)"
+"0",""
+"0","inventario %>%"
+"0","  mutate(aparece_como_origen  = ip %in% ips_origen,"
+"0","         aparece_como_destino = ip %in% ips_destino) %>%"
+"0","  kable()"

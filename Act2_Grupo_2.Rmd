@@ -1,0 +1,384 @@
+---
+title: "Act2_Grupo2"
+output: html_document
+date: "2026-12-15"
+author:
+  - "Carlini, Gianluca"
+  - "Gutiérrez, Javier"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 3.1 Preparacion y caracterizacion de los datos
+## Configuracion y carga de librerias
+
+```{r paquetes, warning=FALSE, message=FALSE}
+# Mostrar fracciones de segundo al imprimir fechas (algunos registros tienen .500)
+options(digits.secs = 3)
+
+library(readr)      # importación de CSV con tipos explícitos
+library(dplyr)      # manipulación de datos
+library(tidyr)      # reestructuración
+library(lubridate)  # fechas y horas en UTC
+library(knitr)      # tablas en el informe
+
+# Rutas relativas
+dir_datos      <- "datos"
+dir_resultados <- "resultados"
+if (!dir.exists(dir_resultados)) dir.create(dir_resultados)
+```
+
+## Importacion de los datos
+
+```{r pressure, echo=FALSE}
+inicios_raw <- read_csv(file.path(dir_datos, "inicios_tcp.csv"),
+                        col_types = cols(.default = col_character()))
+
+inventario <- read_csv(file.path(dir_datos, "inventario.csv"),
+                       col_types = cols(.default = col_character()))
+
+autorizaciones_raw <- read_csv(file.path(dir_datos, "autorizaciones.csv"),
+                               col_types = cols(.default = col_character()))
+```
+
+## Conversion de tipos (UTC)
+```{r}
+inicios <- inicios_raw %>%
+  mutate(
+    fecha_hora     = ymd_hms(fecha_hora, tz = "UTC"),
+    puerto_origen  = as.integer(puerto_origen),
+    puerto_destino = as.integer(puerto_destino)
+  )
+
+autorizaciones <- autorizaciones_raw %>%
+  mutate(
+    inicio_utc   = ymd_hms(inicio_utc, tz = "UTC"),
+    fin_utc      = ymd_hms(fin_utc,    tz = "UTC"),
+    puerto_desde = as.integer(puerto_desde),
+    puerto_hasta = as.integer(puerto_hasta)
+  )
+```
+
+## Numero de filas y columnas
+```{r}
+dimensiones <- tibble(
+  archivo  = c("inicios_tcp.csv", "inventario.csv", "autorizaciones.csv"),
+  filas    = c(nrow(inicios), nrow(inventario), nrow(autorizaciones)),
+  columnas = c(ncol(inicios), ncol(inventario), ncol(autorizaciones))
+)
+kable(dimensiones)
+```
+
+## Nombres y tipos de campos
+```{r}
+str(inicios)
+str(autorizaciones)
+str(inventario)
+
+# Tabla resumen de tipos para el informe
+tibble(campo = names(inicios),
+       tipo  = sapply(inicios, function(x) class(x)[1])) %>% kable()
+```
+
+
+## Verificacion de la conversion de las fechas (Que ninguna fecha sea NA, que sea UTC y que se conserven todas las fracciones de segundos)
+```{r}
+# 1. Fallos de conversión: texto no vacío que no se ha convertido en fecha
+sum(is.na(inicios$fecha_hora) & !is.na(inicios_raw$fecha_hora))   
+
+# 2. Zona horaria del objeto
+tz(inicios$fecha_hora)                                            
+
+# 3. Comparación texto original vs. fecha convertida (ida y vuelta)
+comprobacion <- inicios_raw %>%
+  select(id_registro, texto_original = fecha_hora) %>%
+  mutate(convertida = format(inicios$fecha_hora, "%Y-%m-%dT%H:%M:%OS3Z", tz = "UTC"),
+         coincide   = texto_original == convertida)
+sum(!comprobacion$coincide)                                       
+
+# Ejemplo con fracción de segundo
+inicios %>% filter(id_registro == "R00288") %>% select(id_registro, fecha_hora)
+
+# Lo mismo para las autorizaciones
+sum(is.na(autorizaciones$inicio_utc)); sum(is.na(autorizaciones$fin_utc))
+```
+
+## Campos ausentes
+```{r}
+contar_na <- function(df, nombre) {
+  tibble(archivo = nombre,
+         campo   = names(df),
+         n_NA    = sapply(df, function(x) sum(is.na(x))),
+         n_vacio = sapply(df, function(x) sum(trimws(as.character(x)) == "", na.rm = TRUE)))
+}
+
+bind_rows(contar_na(inicios, "inicios_tcp"),
+          contar_na(inventario, "inventario"),
+          contar_na(autorizaciones, "autorizaciones")) %>%
+  filter(n_NA > 0 | n_vacio > 0) %>%
+  kable() #Retorna tabla vacia => NO hay valores ausentes
+```
+
+## Identificadores 'id_registro' duplicados
+
+```{r}
+n_duplicados <- inicios %>% count(id_registro) %>% filter(n > 1)
+nrow(n_duplicados)                        
+n_distinct(inicios$id_registro) == nrow(inicios)   
+```
+
+## Valores de dominio (protocolo y sensor)
+```{r}
+count(inicios, protocolo)
+count(inicios, sensor)
+range(inicios$puerto_destino); range(inicios$puerto_origen)
+```
+## Periodo declarado vs el rango observado
+
+```{r}
+inicio_periodo <- ymd_hms("2026-11-16 08:00:00", tz = "UTC")
+fin_periodo    <- ymd_hms("2026-11-16 10:00:00", tz = "UTC")
+
+primera_obs <- min(inicios$fecha_hora)
+ultima_obs  <- max(inicios$fecha_hora)
+
+inicios <- inicios %>%
+  mutate(en_periodo = fecha_hora >= inicio_periodo & fecha_hora < fin_periodo)
+
+tibble(
+  concepto = c("Inicio declarado", "Fin declarado (excluido)",
+               "Primera observación", "Última observación",
+               "Registros dentro del periodo", "Registros fuera del periodo"),
+  valor = c(format(inicio_periodo, tz = "UTC", usetz = TRUE),
+            format(fin_periodo,    tz = "UTC", usetz = TRUE),
+            format(primera_obs,    tz = "UTC", usetz = TRUE),
+            format(ultima_obs,     tz = "UTC", usetz = TRUE),
+            sum(inicios$en_periodo), sum(!inicios$en_periodo))
+) %>% kable()
+```
+
+Los 608 registros caen dentro de la ventana declarada en la actividad.
+
+## Equipos del inventario y resumen de actividad por IP
+
+```{r}
+ips_origen  <- unique(inicios$ip_origen)
+ips_destino <- unique(inicios$ip_destino)
+
+inventario %>%
+  mutate(aparece_como_origen  = ip %in% ips_origen,
+         aparece_como_destino = ip %in% ips_destino) %>%
+  kable()
+
+# IP observadas que NO están en el inventario
+setdiff(union(ips_origen, ips_destino), inventario$ip)
+```
+
+## Resumen por IP origen
+
+```{r}
+resumen_origen <- inicios %>%
+  group_by(ip_origen) %>%
+  summarise(registros            = n(),
+            destinos_distintos   = n_distinct(ip_destino),
+            puertos_dst_distintos = n_distinct(puerto_destino),
+            primera              = min(fecha_hora),
+            ultima               = max(fecha_hora),
+            .groups = "drop") %>%
+  left_join(inventario, by = c("ip_origen" = "ip")) %>%
+  select(ip_origen, nombre_equipo, rol, criticidad, everything()) %>%
+  arrange(desc(registros))
+kable(resumen_origen)
+```
+
+
+## Resumen por IP destino
+
+```{r}
+resumen_destino <- inicios %>%
+  group_by(ip_destino) %>%
+  summarise(registros             = n(),
+            origenes_distintos    = n_distinct(ip_origen),
+            puertos_dst_distintos = n_distinct(puerto_destino),
+            primera               = min(fecha_hora),
+            ultima                = max(fecha_hora),
+            .groups = "drop") %>%
+  left_join(inventario, by = c("ip_destino" = "ip")) %>%
+  mutate(nombre_equipo = coalesce(nombre_equipo, "No inventariado (externo ficticio)")) %>%
+  select(ip_destino, nombre_equipo, rol, criticidad, everything()) %>%
+  arrange(desc(registros))
+kable(resumen_destino)
+```
+
+
+## Ordenacion cronologia (Los registros no estan ordenados por default)
+
+```{r}
+  is.unsorted(inicios$fecha_hora)   # esperado: TRUE, el fichero está desordenado
+
+inicios <- inicios %>%
+  arrange(ip_origen, ip_destino, puerto_destino, protocolo, fecha_hora, id_registro)
+
+# Verificación: dentro de cada grupo PER-02, las fechas son no decrecientes
+inicios %>%
+  group_by(ip_origen, ip_destino, puerto_destino, protocolo) %>%
+  summarise(ordenado = !is.unsorted(fecha_hora), .groups = "drop") %>%
+  summarise(grupos = n(), grupos_ordenados = sum(ordenado))
+```
+
+## Generacion de resultados intermedios
+```{r}
+write_csv(resumen_origen,  file.path(dir_resultados, "resumen_actividad_origen.csv"))
+write_csv(resumen_destino, file.path(dir_resultados, "resumen_actividad_destino.csv"))
+```
+
+
+# 3.2 Implementar y Aplicar EV-02 (to do)
+
+## Procedimiento
+EV-02 se aplica al conjunto completo de inicios TCP, sin filtrar antes ninguna IP. Los pasos son:
+
+1) Asignar ventana. Cada registro se asigna a una ventana fija de 20 s alineada con 2026-11-16 08:00:00 UTC. El índice de ventana se calcula como el número entero de bloques de 20 s transcurridos desde ese origen: floor((fecha_hora − 08:00:00) / 20). Con este cálculo cada ventana incluye su inicio y excluye su final, [inicio, inicio + 20 s). Un registro a las 08:00:20.000 pertenece a la ventana 1, no a la 0.
+
+2) Agrupar por ip_origen, ip_destino, protocolo y ventana.
+
+3) Medir en cada grupo y ventana el número de registros y el número de puertos de destino distintos (n_distinct). Varios registros al mismo puerto cuentan como un solo puerto.
+
+4) Activar una alerta cuando el número de puertos distintos es mayor o igual a 20.
+
+5) Recuperar todos los registros del grupo y la ventana de cada alerta, incluidos los que repitan puerto. Así se obtienen sus id_registro como evidencias.
+
+## Parametros de la regla (se fijan las reglas de EV-02)
+
+```{r}
+EV02_ventana_seg  <- 20
+EV02_umbral       <- 20
+EV02_origen       <- ymd_hms("2026-11-16 08:00:00", tz = "UTC")  # = inicio_periodo
+```
+
+## Asignacion de ventas a todo el conjunto de datos
+```{r}
+inicios_ev02 <- inicios %>%
+  filter(en_periodo) %>%                       # periodo [08:00, 10:00); aca son los 608
+  mutate(
+    seg_desde_origen = as.numeric(difftime(fecha_hora, EV02_origen, units = "secs")), #Difftime conserva fracciones de segundo
+    ventana_idx      = floor(seg_desde_origen / EV02_ventana_seg),
+    inicio_ventana   = EV02_origen + ventana_idx * EV02_ventana_seg,
+    fin_ventana      = inicio_ventana + EV02_ventana_seg
+  )
+
+# Comprobación: todo registro cae en [inicio_ventana, fin_ventana)
+stopifnot(all(inicios_ev02$fecha_hora >= inicios_ev02$inicio_ventana &
+              inicios_ev02$fecha_hora <  inicios_ev02$fin_ventana))
+range(inicios_ev02$ventana_idx)   # entre 0 y 359 (120 min × 3 ventanas/min)
+```
+
+## Recuento por grupo y por ventana
+
+```{r}
+ev02_conteo <- inicios_ev02 %>%
+  group_by(ip_origen, ip_destino, protocolo, ventana_idx, inicio_ventana, fin_ventana) %>%
+  summarise(
+    n_registros       = n(),
+    n_puertos_dst     = n_distinct(puerto_destino),
+    puerto_dst_min    = min(puerto_destino),
+    puerto_dst_max    = max(puerto_destino),
+    primera_obs       = min(fecha_hora),
+    ultima_obs        = max(fecha_hora),
+    .groups = "drop"
+  )
+
+nrow(ev02_conteo)                 # combinaciones grupo-ventana evaluadas
+summary(ev02_conteo$n_puertos_dst)
+
+# Las combinaciones con más puertos distintos, para ver el contexto alrededor del umbral
+ev02_conteo %>% arrange(desc(n_puertos_dst)) %>% head(8)
+```
+
+Aqui obtenemos 503 combinaciones grupo-ventanas que se pueden observar en ev02_conteo. Casi toda la actividad son contactos aislados a 1 o dos puertos.
+
+## Aplicacion del umbral y generacion de alertas
+```{r}
+ev02_alertas <- ev02_conteo %>%
+  filter(n_puertos_dst >= EV02_umbral) %>%
+  arrange(inicio_ventana, ip_origen, ip_destino) %>%
+  mutate(id_alerta = sprintf("EV02-A%02d", row_number()),
+         regla     = "EV-02 v1.0")
+
+nrow(ev02_alertas)
+```
+
+## Recuperacion de evidencias
+
+Para cada alerta se recuperan todos los registros de su grupo y ventana mediante un join con las claves de agrupación
+```{r}
+ev02_evidencias <- ev02_alertas %>%
+  select(id_alerta, ip_origen, ip_destino, protocolo, ventana_idx,
+         inicio_ventana, fin_ventana) %>%
+  inner_join(inicios_ev02 %>% select(-inicio_ventana, -fin_ventana),
+             by = c("ip_origen", "ip_destino", "protocolo", "ventana_idx")) %>%
+  arrange(id_alerta, fecha_hora, id_registro)
+
+# Control de coherencia: las evidencias reproducen los recuentos de la alerta
+ev02_evidencias %>%
+  group_by(id_alerta) %>%
+  summarise(n = n(), puertos = n_distinct(puerto_destino)) %>%
+  left_join(ev02_alertas %>% select(id_alerta, n_registros, n_puertos_dst), by = "id_alerta") %>%
+  mutate(ok = n == n_registros & puertos == n_puertos_dst)
+
+# Añadir a la tabla de alertas la lista de id_registro separada por ";"
+ev02_alertas <- ev02_alertas %>%
+  left_join(ev02_evidencias %>%
+              group_by(id_alerta) %>%
+              summarise(id_registros = paste(id_registro, collapse = ";")),
+            by = "id_alerta")
+```
+
+ev02_evidencias se utilizara en el apartado 3.4 para investigar las alertas.
+
+## Presentacion de las alertas
+```{r}
+ev02_alertas %>%
+  transmute(id_alerta, ip_origen, ip_destino, protocolo,
+            inicio_ventana = format(inicio_ventana, "%Y-%m-%d %H:%M:%OS3 UTC", tz = "UTC"),
+            fin_ventana    = format(fin_ventana,    "%Y-%m-%d %H:%M:%OS3 UTC", tz = "UTC"),
+            n_registros, n_puertos_dst,
+            rango_puertos = paste0(puerto_dst_min, "-", puerto_dst_max)) %>%
+  kable()
+```
+En las tres alertas hay tantos registros como puertos distintos (24). Es decir, ningún puerto se repite dentro de la ventana: cada registro es un puerto consecutivo de un rango de 24.
+
+## Exportacion de EV02_20s.csv y grafico de apoyo
+
+```{r}
+ev02_export <- ev02_alertas %>%
+  transmute(id_alerta, regla, ip_origen, ip_destino, protocolo,
+            inicio_ventana = format(inicio_ventana, "%Y-%m-%dT%H:%M:%OS3Z", tz = "UTC"),
+            fin_ventana    = format(fin_ventana,    "%Y-%m-%dT%H:%M:%OS3Z", tz = "UTC"),
+            n_registros, n_puertos_dst, puerto_dst_min, puerto_dst_max,
+            id_registros)
+
+write_csv(ev02_export, file.path(dir_resultados, "EV02_20s.csv"), na = "NA")
+```
+
+```{r}
+library(ggplot2)
+
+ggplot(ev02_conteo, aes(x = inicio_ventana, y = n_puertos_dst)) +
+  geom_point(aes(colour = n_puertos_dst >= EV02_umbral), alpha = 0.7) +
+  geom_hline(yintercept = EV02_umbral, linetype = "dashed") +
+  scale_colour_manual(values = c(`FALSE` = "grey60", `TRUE` = "firebrick"),
+                      labels = c("Bajo umbral", "Alerta EV-02"), name = NULL) +
+  labs(x = "Inicio de ventana (UTC)", y = "Puertos de destino distintos",
+       title = "EV-02: puertos distintos por pareja origen-destino y ventana de 20 s") +
+  theme_minimal()
+```
+
+Cada punto es una pareja origen–destino en una ventana de 20 s. Casi todos los puntos están en 1–2 puertos. Tres puntos destacan con claridad por encima del umbral de 20 y son las tres alertas.
+
+En resumen, al aplicar EV-02 a los 608 registros se evaluaron 503 combinaciones de pareja y ventana y se generaron 3 alertas. Cada una corresponde a 24 puertos consecutivos contactados en menos de 20 s, en tres parejas origen–destino distintas y en momentos separados (08:10, 08:25 y 08:40 UTC). Las alertas describen intentos de conexión a muchos puertos, no conexiones establecidas ni actividad maliciosa confirmada.
+
+
+

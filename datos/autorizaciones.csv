@@ -1,0 +1,7 @@
+id_autorizacion,ip_origen,ip_destino,inicio_utc,fin_utc,puerto_desde,puerto_hasta,protocolo,descripcion,responsable
+MNT-101,10.40.1.20,10.40.2.10,2026-11-16T08:10:00.000Z,2026-11-16T08:11:00.000Z,2000,2011,TCP,Revision tecnica del primer rango,Equipo de operaciones
+MNT-102,10.40.1.20,10.40.2.10,2026-11-16T08:10:00.000Z,2026-11-16T08:11:00.000Z,2012,2023,TCP,Revision tecnica del segundo rango,Equipo de operaciones
+MNT-201,10.40.1.21,10.40.2.20,2026-11-16T08:25:00.000Z,2026-11-16T08:26:00.000Z,3000,3011,TCP,Prueba acotada de conectividad,Equipo de operaciones
+MNT-301,10.40.1.11,10.40.2.30,2026-11-16T08:00:00.000Z,2026-11-16T08:10:00.000Z,4000,4023,TCP,Revision anterior limitada a este horario,Equipo de operaciones
+MNT-401,10.40.1.30,203.0.113.80,2026-11-16T08:55:00.000Z,2026-11-16T09:30:00.000Z,443,443,TCP,Comprobacion periodica de disponibilidad,Equipo de operaciones
+MNT-402,10.40.1.32,10.40.2.30,2026-11-16T09:05:00.000Z,2026-11-16T09:35:00.000Z,445,445,TCP,Verificacion de acceso al servidor de archivos,Equipo de operaciones

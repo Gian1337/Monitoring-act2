@@ -1,0 +1,7 @@
+ip_destino,nombre_equipo,rol,criticidad,registros,origenes_distintos,puertos_dst_distintos,primera,ultima,ambito
+10.40.2.40,SRV-PRUEBAS,servidor_pruebas,baja,159,7,28,2026-11-16T08:00:43.000Z,2026-11-16T09:59:15.000Z,interno
+10.40.2.10,SRV-WEB,servidor_web,alta,157,7,28,2026-11-16T08:00:09.000Z,2026-11-16T09:59:00.000Z,interno
+10.40.2.20,SRV-ERP,servidor_gestion,alta,135,7,28,2026-11-16T08:02:42.000Z,2026-11-16T09:59:59.000Z,interno
+10.40.2.30,SRV-ARCHIVOS,servidor_archivos,media,135,7,28,2026-11-16T08:00:01.000Z,2026-11-16T09:59:37.000Z,interno
+203.0.113.80,No inventariado (externo ficticio),NA,NA,12,1,1,2026-11-16T09:00:00.000Z,2026-11-16T09:22:00.000Z,NA
+198.51.100.90,No inventariado (externo ficticio),NA,NA,10,1,1,2026-11-16T09:05:00.000Z,2026-11-16T09:32:00.000Z,NA

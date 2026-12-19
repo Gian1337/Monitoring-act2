@@ -1,0 +1,798 @@
+---
+title: "Práctica 8. Análisis exploratorio y contexto"
+subtitle: "Continuación de la práctica de la sesión 7"
+lang: es
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: false
+    code_folding: show
+params:
+  mostrar_codigo: true
+  ampliaciones: false
+---
+
+```{r opciones_documento, include=FALSE}
+knitr::opts_chunk$set(echo = params$mostrar_codigo, message = FALSE,
+                     warning = TRUE, fig.width = 9, fig.height = 5)
+```
+
+## ¿Qué vamos a hacer?
+
+En la práctica 7 continuamos el análisis de los registros de tráfico de red. Seleccionamos los **SYN iniciales**, organizamos los contactos por **IP de origen**, **IP de destino** y **ventanas temporales**, y aplicamos la regla de detección para localizar posibles exploraciones de puertos. También contrastamos la actividad con los mantenimientos documentados y comenzamos a trabajar con una muestra más amplia de registros.
+
+En esta práctica cambiaremos la unidad de análisis. En lugar de estudiar cada pareja de origen y destino, resumiremos la **actividad de cada equipo de origen durante periodos de cinco minutos**.
+
+Calcularemos tres medidas:
+
+- **SYN observados**: cantidad de SYN iniciales del equipo durante el periodo.
+
+- **Destinos distintos**: cantidad de direcciones IP de destino diferentes contactadas.
+
+- **Puertos distintos**: cantidad de puertos de destino diferentes contactados, considerando todos los destinos del grupo.
+
+Guardaremos esta tabla de comportamiento en la carpeta `resultados` para reutilizarla en las siguientes sesiones.
+
+A continuación, **incorporaremos la información del inventario y realizaremos un análisis exploratorio**: describiremos las distribuciones, compararemos equipos con funciones similares. Seleccionaremos algunos comportamientos que destaquen, recuperaremos sus registros de origen y justificaremos qué variables conservaremos para el agrupamiento de la sesión 9.
+
+El objetivo es comprender los patrones observados y decidir cuáles requieren una revisión adicional. Un valor elevado o poco frecuente no demuestra, por sí solo, que exista actividad maliciosa.
+
+# Estructura del proyecto
+
+Continuaremos trabajando en el mismo proyecto de RStudio de la sesión 7. Guardaremos este Rmd en la carpeta principal y utilizaremos las carpetas `datos/` y `resultados/`.
+
+| Ubicación | Archivo | Procedencia o función |
+|------------------|------------------|------------------------------------|
+| `datos/` | `tramas_sesion7_ampliada.csv` | Registros de tráfico que importaremos para construir la tabla de comportamiento y recuperar las evidencias de los casos seleccionados. |
+| `datos/` | `inventario_sesion7.csv` | Información descriptiva de los activos, que incorporaremos para contextualizar sus comportamientos. |
+| `resultados/` | `comportamiento_equipos300s.csv` | Tabla por equipo y periodo de cinco minutos que **generaremos en esta práctica** y guardaremos para reutilizarla. |
+| `resultados/` | Archivos con prefijo `s8_` | Resúmenes, casos de revisión, evidencias, comprobaciones y figuras de la práctica 8. |
+| `resultados/` | `base_sesion9.csv` | Tabla de comportamiento con contexto y referencias, preparada para el agrupamiento de la sesión 9. |
+| Carpeta principal | Este Rmd | Código, explicaciones e interpretación de la práctica 8. |
+
+Los archivos de la práctica anterior pueden permanecer en sus carpetas. **No es necesario eliminarlos ni crear otro proyecto.** Si el inventario y las tramas todavía están junto al Rmd anterior, colócalos en `datos/`. Para volver a ejecutar la práctica 7, adapta también sus rutas de lectura.
+
+Utilizaremos **rutas relativas a la carpeta principal del proyecto**. Por ejemplo, leeremos las tramas desde `datos/tramas_sesion7_ampliada.csv` y guardaremos la tabla de comportamiento en `resultados/comportamiento_equipos300s.csv`.
+
+Los nuevos resúmenes y figuras llevarán el prefijo `s8_`. Las excepciones serán `comportamiento_equipos300s.csv` y `base_sesion9.csv`. Al ejecutar nuevamente la práctica, se actualizarán estos archivos de salida, mientras que los archivos de entrada permanecerán sin modificar.
+
+Para generar el informe utiliza **Knit**. El parámetro `mostrar_codigo: true` muestra el código; con `false`, el código se oculta en el HTML, pero los bloques siguen ejecutándose. Para estudiar, conviene dejarlo en `true`.
+
+La práctica distingue un **recorrido principal** y tres **ampliaciones opcionales**, situadas al final. Para la sesión de clase seguiremos el recorrido principal. El parámetro `ampliaciones: false` evita ejecutar los bloques opcionales al generar el informe. Para incluirlos, cambia ese valor a `true`. Ningún bloque principal depende de los objetos creados en las ampliaciones. Sus explicaciones siguen disponibles al final del documento para consulta.
+
+# Preparación e importación
+
+## Cargar paquetes
+
+```{r paquetes, warning=FALSE, message=FALSE}
+library(readr)
+library(tidyr)
+library(ggplot2)
+library(dplyr)
+
+```
+
+## Importar registros de tráfico e inventario
+
+Importamos dos archivos que utilizaremos durante la práctica:
+
+- **`tramas_sesion7_ampliada.csv`:** contiene los 8.126 registros de tramas de una muestra. A partir de ellos construiremos la tabla de comportamiento por equipo y periodo de cinco minutos.
+
+- **`inventario_sesion7.csv`:** contiene información descriptiva de los 43 activos internos de la muestra, como su dirección IP, nombre, rol, criticidad y ámbito. Esta información nos ayudará a contextualizar los comportamientos observados.
+
+```{r importar_ampliada}
+ampliada <- read_csv("datos/tramas_sesion7_ampliada.csv", show_col_types = FALSE)
+
+inventario <- read_csv("datos/inventario_sesion7.csv", show_col_types = FALSE)
+
+
+```
+
+Resultado esperado: **8.126 registros de tramas sintéticas**, con once campos. La muestra incluye SYN, respuestas SYN/ACK, ACK y rechazos.
+
+# Unidad de análisis: equipo y periodo
+
+Para explorar el comportamiento de los equipos, resumiremos los registros de tráfico en **periodos de cinco minutos**. Cada fila de la nueva tabla representará la actividad de **un equipo de origen durante uno de esos periodos**, considerando conjuntamente todos los destinos que haya contactado.
+
+Para cada combinación de equipo y periodo calcularemos el número de **SYN iniciales observados**, **las direcciones IP de destino distintas** y los **puertos de destino distintos**. Así podremos comparar un equipo en diferentes momentos y contrastar su comportamiento con el de otros equipos.
+
+Conservaremos también las referencias de las tramas utilizadas para poder comprobar los resultados y guardaremos la tabla en `resultados/comportamiento_equipos300s.csv` para reutilizarla en los siguientes apartados y sesiones.
+
+```{r equipo_periodo}
+
+duracion_periodo_s <- 300
+
+syn_ampliada <- ampliada %>% filter(syn == TRUE, ack == FALSE)
+
+comportamiento <- syn_ampliada %>%
+  mutate(periodo_s = floor(tiempo_s / duracion_periodo_s) * duracion_periodo_s) %>%
+  group_by(ip_origen, periodo_s) %>%
+  summarise(syn_observados = n(),
+    destinos_distintos = n_distinct(ip_destino),
+    puertos_distintos = n_distinct(tcp_puerto_destino),
+    tramas_referencia = paste(sort(trama), collapse = ";"), .groups = "drop") %>%
+  arrange(periodo_s, ip_origen) %>%
+  mutate(fin_periodo_s = periodo_s + duracion_periodo_s,
+    duracion_periodo_s = duracion_periodo_s,
+    archivo_origen = "tramas_sesion7_ampliada.csv")
+
+dir.create("resultados", showWarnings = FALSE)
+write_csv(comportamiento, "resultados/comportamiento_equipos300s.csv")
+
+comportamiento %>% summarise(filas = n(),                                    equipos = n_distinct(ip_origen), periodos = n_distinct(periodo_s))
+```
+
+Hay 960 filas: 20 equipos con observaciones en cada uno de los 48 periodos.
+
+La cobertura declarada de esta muestra sintética comprende [0,14400) segundos relativos. Los periodos son de la forma [inicio, fin): incluyen el inicio y excluyen el final.
+
+| Columna | Cómo se interpreta |
+|:-------------------------|:---------------------------------------------|
+| `ip_origen` | Equipo que emitió los SYN iniciales. |
+| `periodo_s` | Inicio del periodo, en segundos desde el origen temporal de esta muestra. |
+| `syn_observados` | Número de registros con SYN activo y ACK inactivo. |
+| `destinos_distintos` | Número de IP de destino diferentes dentro del equipo y periodo. |
+| `puertos_distintos` | Número de puertos de destino diferentes, considerando todos los destinos del grupo. |
+| `fin_periodo_s` | Final excluido del periodo. |
+| `duracion_periodo_s` | Duración utilizada para construir el resumen, 300 segundos. |
+| `archivo_origen` y `tramas_referencia` | Permiten volver a los registros que sustentan el resumen. |
+
+Dos filas con la misma IP y distintos periodos representan observaciones diferentes. Un SYN inicial muestra un intento observado. No confirma que se haya establecido una conexión ni que se hayan intercambiado datos de aplicación.
+
+# Añadir el inventario
+
+Utilizamos el inventario importado para contextualizar la actividad. Antes de unirlo a la tabla de comportamiento, comprobamos que una misma IP no aparezca repetida, porque eso podría multiplicar las filas del resumen.
+
+```{r revisar_inventario}
+ips_repetidas <- inventario %>%
+  count(ip, name = "veces") %>%
+  filter(veces > 1)
+
+knitr::kable(ips_repetidas)
+```
+
+La tabla de revisión debe quedar vacía. Si aparece una IP repetida, revisamos el inventario antes de continuar.
+
+Incorporamos la información del inventario a la tabla de comportamiento utilizando la **IP de origen** para identificar cada **equipo**. Mediante `left_join()`, relacionamos **ip_origen** de la tabla de comportamiento con **ip del inventario** y añadimos su nombre, rol y criticidad.
+
+Conservamos todas las filas de comportamiento. Como un equipo aparece en distintos periodos, su información se repite en cada uno de ellos. Si una IP no tiene correspondencia en el inventario, los campos añadidos quedan como NA.
+
+| Función o expresión nueva | Explicación |
+|:-------------------------|:---------------------------------------------|
+| `left_join()` | Conserva las filas de la tabla de la izquierda y añade la información de la derecha cuando coinciden las claves. |
+| `by = c("ip_origen" = "ip")` | Relaciona columnas que tienen nombres diferentes en ambas tablas. |
+| `distinct(ip_origen)` | Muestra cada IP una sola vez. |
+| `paste(..., sep = "_")` | Une la IP y el inicio del periodo para crear una referencia de la observación. |
+| `nrow()` | Devuelve el número de filas de una tabla. |
+
+```{r unir_contexto}
+datos <- comportamiento %>%
+  left_join(inventario %>% select(ip, nombre_equipo, rol, criticidad),
+            by = c("ip_origen" = "ip")) %>%
+  mutate(id_observacion = paste(ip_origen, periodo_s, sep = "_"))
+
+
+```
+
+960 filas antes y después, y ningún origen sin rol. El inventario contiene 43 activos, pero solo 20 actúan como orígenes en esta tabla. La criticidad incorporada es la **del origen**, no la de todos los destinos que contacta.
+
+# Reestructuración de las medidas
+
+En el apartado anterior calculamos tres variables para describir la actividad de cada equipo de origen durante un periodo de cinco minutos:
+
+- **syn_observados:** número de SYN iniciales observados.
+- **destinos_distintos**: número de direcciones IP de destino diferentes contactadas.
+- **puertos_distintos**: número de puertos de destino diferentes contactados, considerando todos los destinos del grupo.
+
+Actualmente, cada variable ocupa una columna. Para facilitar sus resúmenes y gráficos, crearemos una tabla auxiliar en **formato largo (tidy format)**, utilizando `pivot_longer()` del paquete tidyr.
+
+Esta transformación reorganiza las tres columnas en dos:
+
+- **variable**: contiene el nombre de la medida.
+- **valor**: contiene su valor para ese equipo y periodo
+
+```{r formato_largo}
+datos_largos <- datos %>%
+  select(id_observacion, ip_origen, periodo_s, rol,
+         syn_observados, destinos_distintos, puertos_distintos) %>%
+  pivot_longer(
+    cols = c(syn_observados, destinos_distintos, puertos_distintos),
+    names_to = "variable",
+    values_to = "valor"
+  )
+
+```
+
+En `pivot_longer()`, `cols` indica las columnas que reorganizamos, mientras que `names_to` y `values_to` establecen los nombres de las dos columnas resultantes.
+
+Por ejemplo, una observación con 3 SYN, 2 destinos y 1 puerto quedaría así:
+
+| id_observacion | variable           | valor |
+|----------------|--------------------|------:|
+| ejemplo_01     | syn_observados     |     3 |
+| ejemplo_01     | destinos_distintos |     2 |
+| ejemplo_01     | puertos_distintos  |     1 |
+
+La tabla auxiliar tendrá 2.880 filas: 960 observaciones × 3 variables. Seguimos teniendo las mismas 960 observaciones de comportamiento; cada una aparece ahora en tres filas, una por medida.
+
+La tabla original `datos` permanece sin cambios. Utilizaremos `datos_largos` para resumir por variable y representar sus distribuciones en paneles separados.
+
+# Comportamiento: valores habituales y variabilidad
+
+Vamos a describir cómo se reparten los valores de las tres variables de comportamiento: SYN observados, destinos distintos y puertos distintos. Nos interesa conocer **qué valores son frecuentes, dónde se sitúa el centro y cuánto varían entre equipos y periodos**.
+
+Para cada variable calcularemos el mínimo, el máximo, la media, la mediana y los cuartiles.
+
+## ¿Qué son los cuartiles?
+
+Los cuartiles son valores de referencia que obtenemos al ordenar los datos de menor a mayor:
+
+| Medida | Qué representa |
+|------------------------------------|------------------------------------|
+| **Q1: primer cuartil** | Valor de referencia por debajo o igual al cual queda aproximadamente el 25 % de los datos. |
+| **Q2: segundo cuartil o mediana** | Divide los datos ordenados en dos mitades. |
+| **Q3: tercer cuartil** | Valor de referencia por debajo o igual al cual queda aproximadamente el 75 % de los datos. |
+
+El intervalo entre Q1 y Q3 describe la mitad central aproximada de los valores. Su amplitud se denomina rango intercuartílico:
+
+$$
+RIC = Q3 - Q1
+$$
+
+Un RIC pequeño indica que los valores centrales están concentrados. Un RIC mayor indica más variabilidad en esa parte de la distribución.
+
+Por ejemplo, para los SYN observados en esta muestra obtenemos:
+
+|  Q1 | Mediana |  Q3 |
+|----:|--------:|----:|
+|   2 |       3 |   4 |
+
+El centro de la distribución se sitúa en 3 SYN por equipo y periodo de cinco minutos. El intervalo entre el primer y el tercer cuartil va de 2 a 4 SYN, por lo que los valores centrales están bastante concentrados. Revisaremos también el máximo y los gráficos para identificar periodos que se alejen de ese comportamiento.
+
+Como trabajamos con recuentos y existen muchos valores repetidos, los cuartiles no siempre separan exactamente el 25 %, el 50 % y el 75 % de las observaciones.
+
+Estos resúmenes describen la muestra. No establecen por sí solos qué actividad es legítima o maliciosa. Más adelante compararemos las distribuciones por rol y utilizaremos el RIC para orientar la revisión de valores extremos.
+
+## Calcular los resúmenes de las tres variables
+
+Calculamos las mismas medidas para SYN, destinos y puertos a partir de las 960 observaciones.
+
+| Función | Qué aporta |
+|:-------------------------|:---------------------------------------------|
+| `quantile(valor, 0.25)` | Primer cuartil, Q1. |
+| `quantile(valor, 0.75)` | Tercer cuartil, Q3. Junto con Q1 describe la mitad central aproximada de los valores. |
+| `median()` | Mediana, una medida del centro por orden. |
+| `mean()` | Media aritmética. Puede aumentar por unos pocos valores grandes. |
+| `sd()` | Desviación estándar muestral, que describe la dispersión. |
+
+```{r resumen_global}
+resumen_global <- datos_largos %>%
+  group_by(variable) %>%
+  summarise(
+    observaciones = n(),
+    minimo = min(valor),
+    q1 = quantile(valor, 0.25),
+    mediana = median(valor),
+    media = mean(valor),
+    q3 = quantile(valor, 0.75),
+    maximo = max(valor),
+    desviacion = sd(valor),
+    .groups = "drop"
+  )
+
+knitr::kable(resumen_global, digits = 2)
+```
+
+Las medianas de SYN, destinos y puertos son 3, 3 y 2, respectivamente. Sus máximos son 32, 18 y 27. Un periodo con 32 SYN puede corresponder a contactos repetidos hacia pocos puertos. Un periodo con 27 puertos distintos tiene otra diversidad, aunque contenga menos registros.
+
+# Examinar la distribución global de cada variable
+
+Primero representaremos los valores de todos los equipos y periodos para identificar cuáles aparecen con mayor frecuencia, cómo se reparten y qué observaciones se alejan de la mayoría.
+
+Cada barra indica cuántas **observaciones de equipo y periodo** presentan un determinado valor. En esta primera representación no distinguimos las IP de origen ni los roles.
+
+Esta visión global nos ayudará a localizar comportamientos poco frecuentes en la muestra. Después compararemos por rol para valorar si las diferencias pueden explicarse por la función de los equipos.
+
+**Nota:** El gráfico a continuación repite el eje X en cada panel y utiliza `axes` y `axis.labels`, disponibles desde ggplot2 3.5.0. Si aparece un error de argumentos no utilizados, comprueba `packageVersion("ggplot2")`. Con una versión anterior puedes retirar solo esas dos líneas: el gráfico conservará sus escalas, aunque los números de X aparecerán únicamente en el panel inferior. Esto no modifica los cálculos.
+
+```{r histograma_global, fig.width=9, fig.height=12}
+
+frecuencias <- datos_largos %>%
+  count(variable, valor, name = "observaciones")
+
+p_distribuciones <- ggplot(
+  frecuencias,aes(x = valor, y = observaciones, fill=variable)) +
+  geom_col( width = 0.8) +
+  geom_text(
+    aes(label = observaciones),
+    vjust = -0.6,
+    size = 3
+  ) +
+  facet_wrap(
+    ~ variable,
+    scales = "fixed",
+    ncol = 1,
+    axes = "all_x",
+    axis.labels = "all_x",
+    labeller = as_labeller(c(
+      syn_observados = "SYN iniciales observados",
+      destinos_distintos = "Destinos distintos",
+      puertos_distintos = "Puertos de destino distintos"
+    ))
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Frecuencia de los valores de comportamiento",
+    x = "Cantidad por equipo y periodo de cinco minutos",
+    y = "Número de observaciones"
+  ) +
+  theme_minimal()
+  
+p_distribuciones
+
+
+```
+
+El gráfico muestra **cuántas observaciones de equipo y periodo presentan cada valor** de las tres variables de comportamiento. Cada panel corresponde a una variable, identificada mediante su título y color.
+
+- **Eje X:** cantidad de SYN, destinos distintos o puertos distintos durante cinco minutos (sin distinguir el momento exacto).
+
+- **Eje Y:** número de observaciones que presentan esa cantidad.
+
+- **Altura de la barra:** frecuencia del valor. El número escrito encima indica su frecuencia exacta.
+
+Por ejemplo, en el panel de destinos, la barra situada en **3** cuenta cuántas veces un equipo contactó exactamente tres destinos diferentes durante un periodo de cinco minutos. Esta barra representa una frecuencia de 386. Significa que hay 386 combinaciones de equipo y periodo de cinco minutos en las que se observaron SYN iniciales hacia exactamente tres IP de destino diferentes.
+
+No son 386 equipos distintos: un mismo equipo puede contribuir en varios periodos. Tampoco significa que hubiera únicamente tres SYN, ya que puede haber varios contactos repetidos hacia esos tres destinos.
+
+**Una barra alta indica un valor frecuente, no una actividad más intensa.** La intensidad o diversidad se lee en la posición horizontal: cuanto mayor sea el valor de X, mayor será la cantidad representada.
+
+La mayor parte de los periodos tiene recuentos pequeños, mientras unos pocos alcanzan valores altos.
+
+# Comportamiento según el rol del equipo
+
+La distribución global nos permite identificar los valores más frecuentes y algunas observaciones que se alejan de la mayoría. Sin embargo, reúne equipos con funciones diferentes, cuyas tareas pueden explicar parte de esa variabilidad.
+
+Ahora **compararemos las tres variables de comportamiento según el rol del equipo**. Por ejemplo, un equipo de soporte puede contactar habitualmente más destinos que un puesto de oficina. Nos interesa comprobar si los valores centrales y su dispersión cambian entre roles.
+
+Utilizaremos **diagramas de cajas y bigotes** (boxplot) para resumir cada distribución:
+
+- **La caja** se extiende desde Q1 hasta Q3 y representa el intervalo central de los datos.
+
+- **La línea dentro de la caja** indica la mediana.
+
+- **Los bigotes** llegan hasta las observaciones más alejadas que permanecen dentro de los límites de Q1 − 1,5 × RIC y Q3 + 1,5 × RIC.
+
+- **Los puntos fuera de los bigotes** señalan valores extremos según este criterio, que revisaremos junto con su contexto.
+
+Cada caja reúne las observaciones de **todos los equipos y periodos de un mismo rol**. Esta comparación nos ayudará a valorar si un comportamiento poco frecuente en la muestra global resulta habitual dentro de una determinada función. Un punto exterior no demuestra, por sí solo, actividad maliciosa.
+
+```{r cajas_por_rol_simple, fig.width=9, fig.height=9}
+
+p_roles <- ggplot(datos_largos, aes(x = valor, y = rol, fill = variable)) +
+  geom_boxplot() +
+  facet_wrap(~ variable, 
+             ncol = 1, 
+             scales= "fixed",
+             axes = "all_x",
+             axis.labels = "all_x") +
+  scale_y_discrete(labels = c(
+    puesto_oficina = "Oficina",
+    soporte = "Soporte",
+    monitorizacion = "Monitorización",
+    servidor_aplicacion = "Servidor de\naplicación",
+    revision_tecnica = "Revisión\ntécnica"
+  )) +
+  labs(
+    title = "Comportamiento según el rol del equipo",
+    x = "Cantidad por equipo y periodo de cinco minutos",
+    y = "Rol del equipo"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+p_roles
+```
+
+`geom_boxplot()` muestra la mediana, los cuartiles y los bigotes. Con la configuración habitual, los bigotes llegan a las observaciones más alejadas dentro de los límites de 1,5 veces el rango intercuartílico. Los puntos fuera de los bigotes merecen revisión, pero no constituyen ataques confirmados.
+
+Las medianas por equipo y periodo son:
+
+| Rol                    | SYN | Destinos distintos | Puertos distintos |
+|------------------------|----:|-------------------:|------------------:|
+| Oficina                |   2 |                  2 |                 2 |
+| Soporte                |   4 |                  3 |                 3 |
+| Monitorización         |   3 |                  3 |                 1 |
+| Servidor de aplicación |   4 |                  3 |                 2 |
+| Revisión técnica       |   2 |                  2 |                 2 |
+
+Soporte suele presentar mayor amplitud de destinos y diversidad de puertos que oficina. Los servidores de aplicación tienen la misma mediana de SYN que soporte, pero una menor mediana de puertos. Los roles, por tanto, ayudan a interpretar las diferencias entre medidas.
+
+También aparecen puntos alejados de sus grupos: soporte alcanza 18 destinos y 27 puertos, y oficina llega a 32 SYN. Los revisaremos sin asumir que su posición demuestra actividad maliciosa.
+
+Las cajas de monitorización se reducen a líneas porque en esta simulación sus periodos mantienen los mismos recuentos. No se trata de una propiedad general de esos equipos. Varios puntos extremos pueden superponerse: el número de puntos visibles no equivale necesariamente al número de observaciones extremas.
+
+# Localizar valores extremos para su revisión
+
+### ¿Con qué referencia identificamos un valor extremo?
+
+En los diagramas de cajas anteriores, cada observación se compara con las de **su mismo rol**. Los cuartiles y los límites se calculan por separado para soporte, oficina, monitorización y los demás roles.
+
+Ahora calcularemos **un límite global para cada variable**, utilizando las observaciones de todos los equipos. Ambas comparaciones responden a preguntas diferentes:
+
+| Referencia | Pregunta                                                   |
+|------------|------------------------------------------------------------|
+| Por rol    | ¿Este valor destaca entre equipos con funciones similares? |
+| Global     | ¿Este valor destaca dentro del conjunto de la muestra?     |
+
+Por ejemplo, un periodo con **5 destinos distintos** supera nuestro límite global de 4,5, pero puede quedar dentro de los bigotes de soporte. No hay contradicción: cambia el conjunto de observaciones utilizado como referencia.
+
+**En esta práctica utilizamos el límite global como un criterio exploratorio sencillo**, para seleccionar observaciones y aprender a recuperar sus evidencias. No lo estamos validando como una regla operativa de detección.
+
+En un entorno real convendría combinar la comparación con equipos similares y el **histórico del propio equipo**, considerando horarios, tareas previstas y autorizaciones.
+
+Utilizaremos el criterio **Q3 + 1,5 × RIC** para seleccionar los valores que superen el límite global de cada variable. Conservaremos el equipo y el periodo correspondientes para recuperar sus evidencias.
+
+```{r calcular_limites}
+limites <- resumen_global %>%
+  select(variable, q1, q3) %>%
+  mutate(
+    ric = q3 - q1,
+    limite_superior = q3 + 1.5 * ric
+  )
+```
+
+A cada observación, añadiremos el límite correspondiente a su variable, seleccionaremos los valores que lo superen y contaremos cuántos aparecen en cada variable. Conservaremos el equipo y el periodo para su revisión posterior.
+
+```{r seleccionar_extremos}
+extremos <- datos_largos %>%
+  left_join(limites, by = "variable") %>%
+  filter(valor > limite_superior) %>%
+  arrange(variable, desc(valor))
+
+extremos %>%
+  count(variable, name = "observaciones_extremas") %>%
+  knitr::kable()
+
+```
+
+Aplicando el criterio **Q3 + 1,5 × RIC**, seleccionamos para revisión los periodos en los que un equipo presenta:
+
+- **5 o más destinos distintos**, porque superan el límite de 4,5.
+
+- **7 o más puertos distintos**, porque superan el límite de 6.
+
+- **8 o más SYN iniciales**, porque superan el límite de 7.
+
+Encontramos **31 observaciones que superan el límite de destinos**, **3 que superan el de puertos** y **5 que superan el de SYN**.
+
+```{r contar_extremos_diferentes}
+extremos %>%
+  distinct(ip_origen, periodo_s) %>%
+  summarise(observaciones_diferentes = n())
+```
+
+Al sumar estos resultados obtenemos 39, pero algunas observaciones aparecen en varias categorías. Por ejemplo, un mismo equipo durante los mismos cinco minutos puede superar tanto el límite de SYN como el de puertos.
+
+**Al contar cada combinación de equipo y periodo una sola vez, quedan 35 observaciones diferentes para revisar.** Esto no significa que sean 35 equipos ni 35 incidentes.
+
+# Elegir tres observaciones para revisarlas en detalle
+
+Hemos localizamos **35 combinaciones de equipo y periodo** que superan al menos un límite global. Para aprender a investigar sus evidencias, revisaremos en detalle **tres ejemplos**, seleccionando el máximo de cada variable:
+
+- El periodo con más SYN iniciales.
+- El periodo con más destinos distintos.
+- El periodo con más puertos distintos.
+
+**La selección de tres ejemplos no sustituye a la revisión de las 35 observaciones.** Guardaremos la lista completa de extremos y dejaremos las restantes pendientes de revisión. Tampoco interpretaremos automáticamente los valores restantes como legítimos.
+
+Buscaremos los máximos en la tabla completa `datos`, sin escribir de antemano las IP que aparecerán. Si hay empate, utilizaremos el orden de IP y periodo para seleccionar de forma reproducible una de las observaciones empatadas.
+
+```{r elegir_casos}
+caso_syn <- datos %>%
+  arrange(desc(syn_observados), ip_origen, periodo_s) %>%
+  slice(1)
+
+caso_destinos <- datos %>%
+  arrange(desc(destinos_distintos), ip_origen, periodo_s) %>%
+  slice(1)
+
+caso_puertos <- datos %>%
+  arrange(desc(puertos_distintos), ip_origen, periodo_s) %>%
+  slice(1)
+
+casos <- bind_rows(caso_syn, caso_destinos, caso_puertos) %>%
+  distinct(ip_origen, periodo_s, .keep_all = TRUE) %>%
+  arrange(periodo_s, ip_origen) %>%
+  mutate(id_revision = paste0("REV-", row_number()))
+
+casos %>%
+  select(id_revision, ip_origen, rol, periodo_s, fin_periodo_s,
+         syn_observados, destinos_distintos, puertos_distintos) %>%
+  knitr::kable()
+```
+
+| Instrucción | Qué hace |
+|------------------------------------|------------------------------------|
+| `arrange(desc(...), ip_origen, periodo_s)` | Sitúa el mayor valor primero y utiliza IP y periodo para resolver empates. |
+| `slice(1)` | Conserva la primera fila de la tabla ordenada. |
+| `bind_rows()` | Reúne las filas elegidas en una tabla. |
+| `distinct(ip_origen, periodo_s, .keep_all = TRUE)` | Evita repetir una observación que sea máximo en varias variables. |
+| `row_number()` y `paste0()` | Construyen identificadores de revisión: `REV-1`, `REV-2`, etc. |
+
+La tabla puede tener menos de tres filas si una misma observación es máxima en varias variables. En esta muestra obtenemos tres distintas. Sus identificadores sirven para relacionar las observaciones seleccionadas con sus evidencias. No son alertas generadas por EV-01 ni incidentes confirmados.
+
+## Describir lo observado y lo que falta comprobar
+
+| Revisión | Equipo y periodo | Observación | Comprobación pendiente |
+|------------------|------------------|------------------|------------------|
+| REV-1 | 10.70.1.12, [2400,2700) | 32 SYN hacia 2 destinos y 2 puertos. Predominan los contactos repetidos. | Consultar la tarea o el proceso que originó los intentos y los registros de los servicios de destino. |
+| REV-2 | 10.70.1.19, [4200,4500) | 27 SYN hacia 4 destinos y 27 puertos. Destaca la diversidad de puertos. | Separar los contactos por destino y contrastarlos con tareas o autorizaciones de revisión técnica. |
+| REV-3 | 10.70.1.20, [6000,6300) | 18 SYN hacia 18 destinos y 2 puertos. Destaca la amplitud de destinos. | Comprobar qué servicios se consultaron y si existía una tarea de descubrimiento o soporte prevista. |
+
+Los tiempos son segundos relativos al inicio de la muestra. **[inicio, fin)** incluye el inicio y excluye el final.
+
+El segundo caso no demuestra que un único destino recibiera contactos a 27 puertos: el resumen reúne cuatro destinos. El rol aporta contexto, pero no documenta una autorización. Para sostener una conclusión necesitamos examinar los registros que forman cada resumen.
+
+# Examinar la evolución temporal de un caso
+
+Una de las observaciones seleccionadas corresponde al equipo `10.70.1.12`, que presenta el mayor número de SYN iniciales en un periodo. Antes de recuperar sus tramas, examinaremos su evolución durante toda la muestra y la compararemos con los otros siete puestos de oficina.
+
+La línea naranja representa este equipo y cada línea gris corresponde a otro puesto de oficina. Esta comparación permite observar si el aumento se concentra en un periodo, si se repite y si otros equipos con funciones similares presentan cambios al mismo tiempo. Estas diferencias orientan la investigación, pero no demuestran actividad maliciosa.
+
+```{r evolucion_oficina, fig.width=10, fig.height=5}
+oficina <- datos %>%
+  filter(rol == "puesto_oficina") %>%
+  arrange(ip_origen, periodo_s)
+
+ggplot(oficina, 
+       aes(x = periodo_s, y = syn_observados, group = ip_origen)) +
+  geom_line(data = oficina %>% filter(ip_origen != "10.70.1.12"),
+            color = "grey70", linewidth = 0.6, alpha = 0.7) +
+  geom_line(data = oficina %>% filter(ip_origen == "10.70.1.12"),
+            color = "#E85211", linewidth = 1) +
+  geom_point(data = oficina %>% filter(ip_origen == "10.70.1.12"),
+    color = "#E85211", size = 1.8) +
+  scale_x_continuous(breaks = seq(0, 14400, by = 900)) +
+  labs(title = "Evolución de los SYN observados en puestos de oficina",
+       subtitle = "Naranja: 10.70.1.12. Gris: los otros siete puestos de oficina",
+       x = "Inicio del periodo de 300 segundos, desde el origen de la muestra",
+       y = "SYN iniciales observados por periodo") +
+  theme_minimal()
+```
+
+# Recuperar y comprobar las evidencias
+
+Reutilizaremos **`syn_ampliada`**, la tabla de SYN iniciales que construimos al comienzo de esta práctica. No necesitamos importar de nuevo las tramas ni repetir su selección.
+
+Para recuperar los registros de los tres casos, asignaremos a cada SYN el mismo periodo utilizado al construir el resumen. Después relacionaremos ambas tablas mediante la **IP de origen y el inicio del periodo**.
+
+```{r recuperar_evidencias}
+syn_con_periodo <- syn_ampliada %>%
+  mutate(
+    periodo_s = floor(tiempo_s / duracion_periodo_s) * duracion_periodo_s
+  )
+
+evidencias <- syn_con_periodo %>%
+  inner_join(
+    casos %>% select(id_revision, ip_origen, periodo_s),
+    by = c("ip_origen", "periodo_s")
+  ) %>%
+  arrange(id_revision, tiempo_s, trama) %>%
+  mutate(archivo_origen = "tramas_sesion7_ampliada.csv")
+
+evidencias %>%
+  select(id_revision, trama, tiempo_s, ip_origen,
+         ip_destino, tcp_puerto_destino) %>%
+  head(10) %>%
+  knitr::kable()
+```
+
+**`inner_join()`.** Conserva las coincidencias entre ambas tablas. Aquí selecciona los registros cuyo origen y periodo aparecen en `casos` y les añade el identificador de revisión. Como cada combinación de origen y periodo aparece una sola vez en `casos`, la unión no multiplica un registro.
+
+Exigir ambas claves evita recuperar otros periodos del mismo equipo. No basta con filtrar la IP.
+
+## Comprobar que los registros reproducen las medidas
+
+Volvemos a contar los SYN, los destinos y los puertos de cada revisión. Así comprobamos que los registros recuperados sustentan el resumen seleccionado.
+
+```{r verificar_evidencias}
+recuento_evidencias <- evidencias %>%
+  group_by(id_revision) %>%
+  summarise(
+    syn_verificados = n(),
+    destinos_verificados = n_distinct(ip_destino),
+    puertos_verificados = n_distinct(tcp_puerto_destino),
+    .groups = "drop"
+  )
+
+control_evidencias <- casos %>%
+  select(id_revision, syn_observados, destinos_distintos, puertos_distintos) %>%
+  left_join(recuento_evidencias, by = "id_revision") %>%
+  mutate(
+    coincide_syn = syn_observados == syn_verificados,
+    coincide_destinos = destinos_distintos == destinos_verificados,
+    coincide_puertos = puertos_distintos == puertos_verificados
+  )
+
+knitr::kable(control_evidencias)
+```
+
+El resultado esperado es que las tres comparaciones sean `TRUE` para todos los casos. Se recuperan **32, 27 y 18 SYN**, respectivamente: **77 registros de evidencia en total**.
+
+Si aparece `FALSE` o `NA`, debemos revisar las claves, la selección de eventos y la duración de los periodos antes de interpretar el caso. Un resultado `TRUE` comprueba la coincidencia entre el resumen y las evidencias recuperadas. No demuestra que la actividad fuera maliciosa ni que una recogida real estuviera completa.
+
+Para localizar una evidencia conservaremos **el archivo de origen y el número de trama**, junto al identificador de revisión. El ejercicio utiliza referencias de un CSV y no proporciona un PCAP.
+
+# Preparar la base para la sesión 9
+
+Conservaremos las tres variables de comportamiento para comenzar el agrupamiento con k-means. Describen intensidad de intentos, amplitud de destinos y diversidad de puertos. En la sesión 9 estudiaremos cómo influye su escala en el resultado.
+
+Es importante distinguir **las variables que se utilizarán en el cálculo** de **la información que nos permitirá interpretar los grupos**:
+
+| Uso | Columnas |
+|------------------------------------|------------------------------------|
+| Variables candidatas para calcular las distancias | `syn_observados`, `destinos_distintos`, `puertos_distintos`. |
+| Contexto para interpretar | Nombre del equipo, rol y criticidad del origen. |
+| Identificación y trazabilidad | IP, periodo, identificador de observación, archivo y referencias de trama. |
+
+Guardar todas estas columnas juntas no significa que todas deban entrar en el modelo. En particular, no convertiremos las IP ni los roles en números arbitrarios para calcular distancias.
+
+```{r preparar_base_sesion9}
+base_sesion9 <- datos %>%
+  select(id_observacion, ip_origen, nombre_equipo, rol, criticidad,
+         periodo_s, fin_periodo_s, duracion_periodo_s,
+         syn_observados, destinos_distintos, puertos_distintos,
+         archivo_origen, tramas_referencia)
+
+base_sesion9 %>%
+  select(-tramas_referencia) %>%
+  head(8) %>%
+  knitr::kable()
+```
+
+**La base contiene las 960 observaciones**, no solo los tres casos ni las 35 observaciones extremas. Necesitamos conservar también los comportamientos frecuentes para estudiar semejanzas entre perfiles. No eliminaremos los extremos por ser altos ni los etiquetaremos como ataques.
+
+# Guardar lo necesario para continuar
+
+Las tablas y los gráficos ya aparecen en el informe. Para reducir el número de archivos, exportaremos únicamente las tablas que permiten continuar el trabajo o verificar la revisión realizada:
+
+| Archivo en `resultados/` | Qué conserva |
+|------------------------------------|------------------------------------|
+| `s8_extremos.csv` | Las 39 filas observación-variable que corresponden a 35 equipos-periodos diferentes. Conserva la selección completa. |
+| `s8_casos_revision.csv` | Las tres observaciones elegidas para la revisión didáctica, con contexto y referencias. |
+| `s8_evidencias_revision.csv` | Los 77 SYN asociados a esos tres casos. |
+| `s8_control_evidencias.csv` | La comparación entre las medidas resumidas y las calculadas desde las evidencias. |
+| `base_sesion9.csv` | Las 960 observaciones, con las tres variables y sus metadatos. |
+
+```{r guardar_tablas}
+dir.create("resultados", showWarnings = FALSE)
+
+write_csv(extremos, "resultados/s8_extremos.csv")
+write_csv(casos, "resultados/s8_casos_revision.csv")
+write_csv(evidencias, "resultados/s8_evidencias_revision.csv")
+write_csv(control_evidencias, "resultados/s8_control_evidencias.csv")
+write_csv(base_sesion9, "resultados/base_sesion9.csv")
+```
+
+La tabla inicial `comportamiento_equipos300s.csv` ya se guardó al construirla. Por tanto, en esta práctica generamos **seis CSV en total**: esa tabla inicial y los cinco anteriores.
+
+Guardamos dos figuras del recorrido principal: la distribución global y la comparación por rol. La figura de intensidad y diversidad se genera y se guarda únicamente si activamos las ampliaciones.
+
+```{r guardar_figuras}
+ggsave("resultados/s8_distribuciones.png", p_distribuciones,
+       width = 9, height = 12)
+
+ggsave("resultados/s8_comparacion_roles.png", p_roles,
+       width = 9, height = 9)
+```
+
+`write_csv()` exporta tablas. `ggsave()` guarda un objeto de gráfico y permite establecer su ancho y alto en pulgadas. Los nombres indican su pertenencia a la sesión 8 para diferenciarlos de las salidas anteriores. Al repetir el código se actualizan estos archivos. Los datos de entrada permanecen sin modificar.
+
+# Resumen
+
+Construimos **`r nrow(datos)` observaciones de comportamiento de `r n_distinct(datos$ip_origen)` equipos**, con periodos de cinco minutos. Describimos sus valores y comprobamos que la función del equipo ayuda a interpretar las diferencias.
+
+El criterio intercuartílico señaló **`r n_distinct(extremos$id_observacion)` observaciones diferentes** en al menos una variable. De ellas revisamos en detalle **`r nrow(casos)` ejemplos de máximos** y recuperamos **`r nrow(evidencias)` SYN de evidencia**. Las demás observaciones señaladas permanecen pendientes de revisión.
+
+Los tres ejemplos muestran patrones diferentes: contactos repetidos hacia pocos puertos, diversidad de puertos y amplitud de destinos. Las evidencias permiten comprobar los recuentos, pero faltan tareas, autorizaciones y registros adicionales para resolver la naturaleza de esa actividad.
+
+Guardamos la base completa para la sesión 9. El siguiente paso será estudiar si existen grupos de observaciones con comportamientos similares, manteniendo el vínculo con sus equipos, periodos y evidencias.
+
+# Ampliaciones opcionales
+
+Estas actividades complementan la exploración, pero no son necesarias para preparar la base de la sesión 9. Sus bloques se ejecutan cuando el parámetro `ampliaciones` tiene el valor `true`.
+
+## A. Consultar los resúmenes numéricos por rol
+
+El recorrido principal ya compara los roles mediante cajas. Esta tabla permite consultar sus medidas exactas si queremos profundizar o comprobar una lectura del gráfico.
+
+```{r resumen_por_rol_opcional, eval=params$ampliaciones}
+resumen_roles <- datos_largos %>%
+  group_by(rol, variable) %>%
+  summarise(
+    equipos = n_distinct(ip_origen),
+    observaciones = n(),
+    mediana = median(valor),
+    media = mean(valor),
+    q1 = quantile(valor, 0.25),
+    q3 = quantile(valor, 0.75),
+    maximo = max(valor),
+    .groups = "drop"
+  )
+
+knitr::kable(resumen_roles, digits = 2)
+```
+
+## B. Representar las cajas agrupadas en un único gráfico
+
+Es una alternativa de presentación de los mismos datos, no un análisis adicional. Cada rol reúne tres cajas diferenciadas por color. Podemos utilizarla para comparar con la figura de paneles y discutir cuál facilita la lectura.
+
+```{r cajas_agrupadas_opcional, eval=params$ampliaciones, fig.width=10, fig.height=6}
+ggplot(datos_largos, aes(x = rol, y = valor, fill = variable)) +
+  geom_boxplot(
+    width = 0.6,
+    position = position_dodge(width=0.7)) +
+  scale_x_discrete(labels = c(
+    puesto_oficina = "Oficina",
+    soporte = "Soporte",
+    monitorizacion = "Monitorización",
+    servidor_aplicacion = "Servidor de\naplicación",
+    revision_tecnica = "Revisión\ntécnica"
+  )) +
+  labs(
+    title = "Comportamiento según el rol del equipo",
+    x = "Rol del equipo",
+    y = "Cantidad por equipo y periodo de cinco minutos",
+    fill = "Variable"
+  ) +
+  theme_minimal()
+```
+
+## C. Relacionar intensidad y diversidad
+
+Hasta ahora hemos examinado cada variable por separado. Ahora estudiaremos **cómo se relacionan los SYN iniciales y los puertos de destino distintos** de un equipo durante cinco minutos.
+
+Estas medidas responden a preguntas diferentes:
+
+| Medida | Pregunta |
+|------------------------------------|------------------------------------|
+| `syn_observados` | ¿Cuántos intentos iniciales observamos? Describe la intensidad de los contactos. |
+| `puertos_distintos` | ¿Cuántos puertos de destino diferentes aparecen? Describe su diversidad, considerando todos los destinos del periodo. |
+
+Un equipo puede emitir muchos SYN hacia un mismo puerto. Por ello, un valor elevado de SYN no implica necesariamente una diversidad elevada de puertos.
+
+### Representar ambas medidas
+
+```{r relacion_syn_puertos_opcional, eval=params$ampliaciones, fig.width=9, fig.height=6}
+p_relaciones <- ggplot(datos,aes(x = syn_observados, 
+                                 y = puertos_distintos, 
+                                 color = rol)) +
+  geom_count(alpha = 0.7) +
+  labs(
+    title = "Intensidad de los contactos y diversidad de puertos",
+    x = "SYN iniciales por equipo y periodo de cinco minutos",
+    y = "Puertos de destino distintos",
+    color = "Rol del equipo",
+    size = "Observaciones coincidentes"
+  ) +
+  theme_minimal()
+
+p_relaciones
+```
+
+Cada observación corresponde a un equipo y periodo. Su posición horizontal indica cuántos SYN emitió y la vertical, cuántos puertos de destino diferentes aparecen. El color identifica el rol.
+
+**`geom_count()`.** Reúne las observaciones que coinciden en ambas coordenadas y pertenecen al mismo rol. Cuantas más coinciden, mayor es el punto. Su tamaño cuenta observaciones de equipo y periodo, no equipos diferentes. Las observaciones de roles distintos pueden seguir superponiéndose.
+
+**Interpretación de esta muestra.** El punto de **32 SYN y 2 puertos** describe numerosos contactos concentrados en pocos puertos. El de **27 SYN y 27 puertos** presenta mayor diversidad: los 27 intentos iniciales se reparten entre 27 puertos diferentes, considerando todos sus destinos. Ambos destacan, pero por motivos diferentes.
+
+Esta comparación justifica conservar ambas medidas para describir comportamientos. El gráfico no informa por sí solo de si la actividad estaba autorizada ni de si las conexiones se establecieron.
+
+```{r guardar_relaciones_opcional, eval=params$ampliaciones}
+ggsave("resultados/s8_relaciones.png", p_relaciones,
+       width = 9, height = 6)
+```

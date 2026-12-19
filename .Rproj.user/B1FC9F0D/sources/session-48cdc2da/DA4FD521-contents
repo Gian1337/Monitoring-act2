@@ -1,0 +1,15 @@
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+# Mostrar fracciones de segundo al imprimir fechas (algunos registros tienen .500)
+options(digits.secs = 3)
+
+library(readr)      # importación de CSV con tipos explícitos
+library(dplyr)      # manipulación de datos
+library(tidyr)      # reestructuración
+library(lubridate)  # fechas y horas en UTC
+library(knitr)      # tablas en el informe
+
+# Rutas relativas
+dir_datos      <- "datos"
+dir_resultados <- "resultados"
+if (!dir.exists(dir_resultados)) dir.create(dir_resultados)

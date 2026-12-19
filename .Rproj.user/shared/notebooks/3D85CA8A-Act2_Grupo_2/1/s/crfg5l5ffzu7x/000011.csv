@@ -1,0 +1,7 @@
+"0",""
+"0","# Añadir a la tabla de alertas la lista de id_registro separada por "";"""
+"0","ev02_alertas <- ev02_alertas %>%"
+"0","  left_join(ev02_evidencias %>%"
+"0","              group_by(id_alerta) %>%"
+"0","              summarise(id_registros = paste(id_registro, collapse = "";"")),"
+"0","            by = ""id_alerta"")"

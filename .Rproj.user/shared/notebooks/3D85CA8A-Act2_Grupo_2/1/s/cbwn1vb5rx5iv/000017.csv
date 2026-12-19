@@ -1,0 +1,2 @@
+"0","write_csv(resumen_origen,  file.path(dir_resultados, ""resumen_actividad_origen.csv""))"
+"0","write_csv(resumen_destino, file.path(dir_resultados, ""resumen_actividad_destino.csv""))"

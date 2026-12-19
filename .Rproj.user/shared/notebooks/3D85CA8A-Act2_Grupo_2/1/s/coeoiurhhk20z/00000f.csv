@@ -1,0 +1,8 @@
+"0","ev02_export <- ev02_alertas %>%"
+"0","  transmute(id_alerta, regla, ip_origen, ip_destino, protocolo,"
+"0","            inicio_ventana = format(inicio_ventana, ""%Y-%m-%dT%H:%M:%OS3Z"", tz = ""UTC""),"
+"0","            fin_ventana    = format(fin_ventana,    ""%Y-%m-%dT%H:%M:%OS3Z"", tz = ""UTC""),"
+"0","            n_registros, n_puertos_dst, puerto_dst_min, puerto_dst_max,"
+"0","            id_registros)"
+"0",""
+"0","write_csv(ev02_export, file.path(dir_resultados, ""EV02_20s.csv""), na = ""NA"")"

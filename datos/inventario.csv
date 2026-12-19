@@ -1,0 +1,12 @@
+ip,nombre_equipo,rol,criticidad,ambito
+10.40.1.10,PC-CONTAB-01,puesto_contabilidad,media,interno
+10.40.1.11,PC-CONTAB-02,puesto_contabilidad,media,interno
+10.40.1.20,SCAN-01,revision_tecnica,media,interno
+10.40.1.21,SOPORTE-01,soporte,media,interno
+10.40.1.30,MON-01,monitorizacion,media,interno
+10.40.1.31,PC-VENTAS-01,puesto_ventas,media,interno
+10.40.1.32,COPIAS-01,copias_programadas,alta,interno
+10.40.2.10,SRV-WEB,servidor_web,alta,interno
+10.40.2.20,SRV-ERP,servidor_gestion,alta,interno
+10.40.2.30,SRV-ARCHIVOS,servidor_archivos,media,interno
+10.40.2.40,SRV-PRUEBAS,servidor_pruebas,baja,interno

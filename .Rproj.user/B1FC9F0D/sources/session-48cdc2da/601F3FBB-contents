@@ -1,0 +1,8 @@
+ip_origen,nombre_equipo,rol,criticidad,registros,destinos_distintos,puertos_dst_distintos,primera,ultima,ambito
+10.40.1.30,MON-01,monitorizacion,media,102,5,4,2026-11-16T08:01:40.000Z,2026-11-16T09:59:46.000Z,interno
+10.40.1.21,SOPORTE-01,soporte,media,99,4,28,2026-11-16T08:00:01.000Z,2026-11-16T09:59:37.000Z,interno
+10.40.1.31,PC-VENTAS-01,puesto_ventas,media,95,5,5,2026-11-16T08:01:35.000Z,2026-11-16T09:59:00.000Z,interno
+10.40.1.20,SCAN-01,revision_tecnica,media,82,4,28,2026-11-16T08:01:09.000Z,2026-11-16T09:59:15.000Z,interno
+10.40.1.10,PC-CONTAB-01,puesto_contabilidad,media,80,4,28,2026-11-16T08:00:09.000Z,2026-11-16T09:53:23.000Z,interno
+10.40.1.11,PC-CONTAB-02,puesto_contabilidad,media,79,4,28,2026-11-16T08:01:49.000Z,2026-11-16T09:58:21.000Z,interno
+10.40.1.32,COPIAS-01,copias_programadas,alta,71,4,4,2026-11-16T08:01:17.000Z,2026-11-16T09:59:59.000Z,interno

@@ -1,0 +1,8 @@
+"0",""
+"0","# IP observadas que NO están en el inventario"
+"0","setdiff(union(ips_origen, ips_destino), inventario$ip)"
+"1","[1]"
+"1"," ""203.0.113.80"" "
+"1"," ""198.51.100.90"""
+"1","
+"
