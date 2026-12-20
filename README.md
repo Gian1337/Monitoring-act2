@@ -78,4 +78,3 @@ Conclusión por caso (observación, interpretación, decisión provisional y com
 ## Datos y limitaciones
 
 Ver `Diccionario_Datos.md`. Solo hay inicios TCP (SYN sin ACK): no hay bytes, duración, respuestas ni contenido de aplicación. Ni la regularidad ni la falta de autorización demuestran actividad maliciosa o mando y control.
-
