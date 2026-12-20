@@ -28,6 +28,10 @@ library(knitr)      # tablas en el informe
 dir_datos      <- "datos"
 dir_resultados <- "resultados"
 if (!dir.exists(dir_resultados)) dir.create(dir_resultados)
+
+# Formato ISO 8601 con milisegundos y Z (UTC). Se suma 0.0005 s antes de truncar
+# para evitar que errores de coma flotante conviertan .600 en .599
+formato_iso <- function(x) format(x + 0.0005, "%Y-%m-%dT%H:%M:%OS3Z", tz = "UTC")
 ```
 
 ## Importacion de los datos
@@ -94,9 +98,9 @@ tz(inicios$fecha_hora)
 # 3. Comparación texto original vs. fecha convertida (ida y vuelta)
 comprobacion <- inicios_raw %>%
   select(id_registro, texto_original = fecha_hora) %>%
-  mutate(convertida = format(inicios$fecha_hora, "%Y-%m-%dT%H:%M:%OS3Z", tz = "UTC"),
+  mutate(convertida = formato_iso(inicios$fecha_hora),
          coincide   = texto_original == convertida)
-sum(!comprobacion$coincide)                                       
+sum(!comprobacion$coincide)   # esperado: 0 (formato_iso redondea al milisegundo)
 
 # Ejemplo con fracción de segundo
 inicios %>% filter(id_registro == "R00288") %>% select(id_registro, fecha_hora)
@@ -159,7 +163,7 @@ tibble(
 ) %>% kable()
 ```
 
-Los 608 registros caen dentro de la ventana declarada en la actividad.
+Los 608 registros caen dentro del periodo de cobertura declarado, [08:00, 10:00) UTC. La cobertura declarada y el rango observado son conceptos distintos: la primera observación es de las 08:00:01 y la última de las 09:59:59, por lo que el rango observado es ligeramente más estrecho que el periodo declarado.
 
 ## Equipos del inventario y resumen de actividad por IP
 
@@ -235,7 +239,7 @@ write_csv(resumen_destino, file.path(dir_resultados, "resumen_actividad_destino.
 ```
 
 
-# 3.2 Implementar y Aplicar EV-02 (to do)
+# 3.2 Implementar y Aplicar EV-02
 
 ## Procedimiento
 EV-02 se aplica al conjunto completo de inicios TCP, sin filtrar antes ninguna IP. Los pasos son:
@@ -258,7 +262,7 @@ EV02_umbral       <- 20
 EV02_origen       <- ymd_hms("2026-11-16 08:00:00", tz = "UTC")  # = inicio_periodo
 ```
 
-## Asignacion de ventas a todo el conjunto de datos
+## Asignación de ventanas a todo el conjunto de datos
 ```{r}
 inicios_ev02 <- inicios %>%
   filter(en_periodo) %>%                       # periodo [08:00, 10:00); aca son los 608
@@ -355,8 +359,8 @@ En las tres alertas hay tantos registros como puertos distintos (24). Es decir, 
 ```{r}
 ev02_export <- ev02_alertas %>%
   transmute(id_alerta, regla, ip_origen, ip_destino, protocolo,
-            inicio_ventana = format(inicio_ventana, "%Y-%m-%dT%H:%M:%OS3Z", tz = "UTC"),
-            fin_ventana    = format(fin_ventana,    "%Y-%m-%dT%H:%M:%OS3Z", tz = "UTC"),
+            inicio_ventana = formato_iso(inicio_ventana),
+            fin_ventana    = formato_iso(fin_ventana),
             n_registros, n_puertos_dst, puerto_dst_min, puerto_dst_max,
             id_registros)
 
@@ -376,9 +380,283 @@ ggplot(ev02_conteo, aes(x = inicio_ventana, y = n_puertos_dst)) +
   theme_minimal()
 ```
 
-Cada punto es una pareja origen–destino en una ventana de 20 s. Casi todos los puntos están en 1–2 puertos. Tres puntos destacan con claridad por encima del umbral de 20 y son las tres alertas.
+Cada punto es una pareja origen–destino en una ventana de 20 s. Casi todos los puntos están en 1–2 puertos. Tres puntos destacan con claridad por encima del umbral de 20 y son las tres alertas. Los dos puntos siguientes (14 y 10 puertos, a las 08:50) no alcanzan el umbral; se analizan en el siguiente apartado.
+
+## Caso en el límite de dos ventanas (no genera alerta)
+
+Los dos grupo-ventana con más puertos por debajo del umbral pertenecen a la misma pareja y son ventanas consecutivas. Se comprueba qué ocurre si se miran juntas:
+
+```{r ev02-limite}
+ev02_conteo %>%
+  filter(n_puertos_dst < EV02_umbral) %>%
+  arrange(desc(n_puertos_dst)) %>%
+  head(2) %>%
+  select(ip_origen, ip_destino, ventana_idx, inicio_ventana, n_registros, n_puertos_dst,
+         puerto_dst_min, puerto_dst_max, primera_obs, ultima_obs) %>%
+  kable()
+
+inicios_ev02 %>%
+  filter(ip_origen == "10.40.1.10", ip_destino == "10.40.2.40", ventana_idx %in% c(150, 151)) %>%
+  summarise(registros = n(), puertos_distintos = n_distinct(puerto_destino),
+            puerto_min = min(puerto_destino), puerto_max = max(puerto_destino),
+            primera = formato_iso(min(fecha_hora)), ultima = formato_iso(max(fecha_hora))) %>%
+  kable()
+```
+
+PC-CONTAB-01 (10.40.1.10) contactó 24 puertos consecutivos (5000-5023) de SRV-PRUEBAS (10.40.2.40) entre las 08:50:15.000 y las 08:50:26.500, es decir, en unos 11,5 s. El límite de ventana a las 08:50:20 reparte esos contactos en 10 puertos (ventana 150) y 14 (ventana 151), de modo que ninguna de las dos ventanas alcanza 20 y EV-02 v1.0 **no genera alerta**. No lo incluimos en las alertas porque la regla se aplica tal como está definida, pero lo recogemos como limitación de las ventanas fijas (los patrones que cruzan un límite de ventana pueden quedar por debajo del umbral) y lo retomamos en las conclusiones. El destino es un servidor de pruebas de criticidad baja.
 
 En resumen, al aplicar EV-02 a los 608 registros se evaluaron 503 combinaciones de pareja y ventana y se generaron 3 alertas. Cada una corresponde a 24 puertos consecutivos contactados en menos de 20 s, en tres parejas origen–destino distintas y en momentos separados (08:10, 08:25 y 08:40 UTC). Las alertas describen intentos de conexión a muchos puertos, no conexiones establecidas ni actividad maliciosa confirmada.
 
 
 
+
+# 3.3 Implementar y aplicar PER-02
+
+## Procedimiento
+
+PER-02 se aplica al conjunto completo, sin ventanas de 20 s. Se agrupa por `ip_origen`, `ip_destino`, `puerto_destino` y `protocolo` (el puerto de origen no define el grupo). Dentro de cada grupo se ordenan los registros por fecha y se calcula el intervalo en segundos entre contactos consecutivos; el primer registro de cada grupo queda como `NA`. Se alerta si el grupo tiene al menos 8 registros, media de intervalos > 0 y CV (desviación típica muestral / media) <= 0,10.
+
+```{r per02-parametros}
+PER02_min_registros <- 8
+PER02_cv_max        <- 0.10
+clave_per <- c("ip_origen", "ip_destino", "puerto_destino", "protocolo")
+```
+
+```{r per02-intervalos}
+# Los grupos de un solo registro no tienen intervalos: sus estadísticos quedan NA y no generan alerta
+inicios_per <- inicios %>%
+  filter(en_periodo) %>%
+  arrange(across(all_of(clave_per)), fecha_hora, id_registro) %>%
+  group_by(across(all_of(clave_per))) %>%
+  mutate(intervalo_s = as.numeric(difftime(fecha_hora, lag(fecha_hora), units = "secs"))) %>%
+  ungroup()
+
+per02_estadisticos <- inicios_per %>%
+  group_by(across(all_of(clave_per))) %>%
+  summarise(n_registros     = n(),
+            media_s         = mean(intervalo_s, na.rm = TRUE),
+            mediana_s       = median(intervalo_s, na.rm = TRUE),
+            min_s           = if (all(is.na(intervalo_s))) NA_real_ else min(intervalo_s, na.rm = TRUE),
+            max_s           = if (all(is.na(intervalo_s))) NA_real_ else max(intervalo_s, na.rm = TRUE),
+            sd_s            = sd(intervalo_s, na.rm = TRUE),
+            cv              = sd_s / media_s,
+            primera_obs     = min(fecha_hora),
+            ultima_obs      = max(fecha_hora),
+            .groups = "drop")
+
+nrow(per02_estadisticos)   # grupos evaluados
+per02_estadisticos %>% filter(n_registros >= PER02_min_registros) %>%
+  arrange(cv) %>% head(8) %>% kable(digits = 4)
+```
+
+## Aplicación del umbral y alertas
+
+```{r per02-alertas}
+per02_alertas <- per02_estadisticos %>%
+  filter(n_registros >= PER02_min_registros, media_s > 0, cv <= PER02_cv_max) %>%
+  arrange(primera_obs, ip_origen, ip_destino, puerto_destino) %>%
+  mutate(id_alerta = sprintf("PER02-A%02d", row_number()),
+         regla     = "PER-02 v1.0")
+
+per02_evidencias <- per02_alertas %>%
+  select(id_alerta, all_of(clave_per)) %>%
+  inner_join(inicios_per, by = clave_per) %>%
+  arrange(id_alerta, fecha_hora, id_registro)
+
+per02_alertas <- per02_alertas %>%
+  left_join(per02_evidencias %>% group_by(id_alerta) %>%
+              summarise(id_registros = paste(id_registro, collapse = ";")),
+            by = "id_alerta")
+
+per02_alertas %>% select(-id_registros, -primera_obs, -ultima_obs) %>% kable(digits = 4)
+```
+
+Se generan tres alertas. Dos tienen CV = 0 (contactos exactamente cada 120 s y cada 180 s) y la tercera tiene CV ≈ 0,021 (intervalos de unos 120 s con una pequeña desviación). El siguiente grupo con >= 8 registros tiene CV ≈ 0,68, muy lejos del umbral, por lo que la separación entre alertas y tráfico normal es clara. La regularidad indica posible automatización; no confirma mando y control.
+
+```{r per02-grafico}
+library(ggplot2)
+inicios_per %>%
+  inner_join(per02_alertas %>% select(id_alerta, all_of(clave_per)), by = clave_per) %>%
+  ggplot(aes(x = fecha_hora, y = id_alerta)) +
+  geom_point(size = 2, colour = "steelblue") +
+  labs(x = "Hora (UTC)", y = NULL,
+       title = "PER-02: instantes de contacto de cada grupo alertado") +
+  theme_minimal()
+```
+
+El gráfico muestra cada contacto de los tres grupos alertados; la separación uniforme entre puntos es la regularidad que detecta la regla.
+
+# 3.4 Investigar las alertas
+
+## Función de cobertura
+
+Un registro está cubierto si coinciden origen, destino y protocolo, su fecha está en [inicio_utc, fin_utc) y su puerto de destino está en [puerto_desde, puerto_hasta]. Se conservan todos los identificadores aplicables (separados por ";") y cada registro cuenta una sola vez.
+
+```{r cobertura}
+cubrir <- function(evid) {
+  evid %>%
+    left_join(autorizaciones %>% select(id_autorizacion, ip_origen, ip_destino, protocolo,
+                                        inicio_utc, fin_utc, puerto_desde, puerto_hasta),
+              by = c("ip_origen", "ip_destino", "protocolo"),
+              relationship = "many-to-many") %>%
+    mutate(aplica = !is.na(id_autorizacion) &
+             fecha_hora >= inicio_utc & fecha_hora < fin_utc &
+             puerto_destino >= puerto_desde & puerto_destino <= puerto_hasta) %>%
+    group_by(id_alerta, id_registro) %>%
+    summarise(autorizaciones_aplicables = if (any(aplica)) paste(sort(id_autorizacion[aplica]), collapse = ";") else NA_character_,
+              .groups = "drop") %>%
+    mutate(cubierto = if_else(is.na(autorizaciones_aplicables), "NO", "SI"))
+}
+
+campos_orig <- c("id_registro", "fecha_hora", "ip_origen", "ip_destino",
+                 "puerto_origen", "puerto_destino", "protocolo", "sensor")
+
+ev02_evid_cov <- ev02_evidencias %>%
+  left_join(cubrir(ev02_evidencias), by = c("id_alerta", "id_registro"))
+per02_evid_cov <- per02_evidencias %>%
+  left_join(cubrir(per02_evidencias), by = c("id_alerta", "id_registro"))
+
+# Una fila por registro y alerta (comprobación: sin duplicados)
+stopifnot(!anyDuplicated(ev02_evid_cov[c("id_alerta", "id_registro")]),
+          !anyDuplicated(per02_evid_cov[c("id_alerta", "id_registro")]))
+```
+
+## Resumen de cobertura por caso
+
+```{r resumen-cobertura}
+resumen_cov <- function(evid_cov) {
+  evid_cov %>%
+    group_by(id_alerta, ip_origen, ip_destino) %>%
+    summarise(registros = n(),
+              cubiertos = sum(cubierto == "SI"),
+              sin_cobertura = sum(cubierto == "NO"),
+              autorizaciones = paste(sort(unique(na.omit(unlist(strsplit(autorizaciones_aplicables, ";"))))), collapse = ";"),
+              .groups = "drop") %>%
+    mutate(cobertura = case_when(sin_cobertura == 0 ~ "Total",
+                                 cubiertos == 0 ~ "Ausencia documentada",
+                                 TRUE ~ "Parcial"))
+}
+
+res_ev  <- resumen_cov(ev02_evid_cov)
+res_per <- resumen_cov(per02_evid_cov)
+
+# Contexto del inventario (función de origen y destino, criticidad del destino)
+contexto <- function(res) {
+  res %>%
+    left_join(inventario %>% select(ip, origen_nombre = nombre_equipo, origen_rol = rol), by = c("ip_origen" = "ip")) %>%
+    left_join(inventario %>% select(ip, destino_nombre = nombre_equipo, destino_rol = rol, destino_criticidad = criticidad), by = c("ip_destino" = "ip")) %>%
+    mutate(destino_nombre = coalesce(destino_nombre, "No inventariado (externo ficticio)"))
+}
+kable(contexto(res_ev))
+kable(contexto(res_per))
+```
+
+Resumen de la cobertura por caso:
+
+| Alerta | Caso | Registros | Cubiertos | Sin cobertura | Autorizaciones | Cobertura |
+|---|---|---|---|---|---|---|
+| EV02-A01 | SCAN-01 → SRV-WEB (alta), puertos 2000-2023 | 24 | 24 | 0 | MNT-101, MNT-102 | Total |
+| EV02-A02 | SOPORTE-01 → SRV-ERP (alta), puertos 3000-3023 | 24 | 12 | 12 | MNT-201 | Parcial (la autorización solo cubre 3000-3011) |
+| EV02-A03 | PC-CONTAB-02 → SRV-ARCHIVOS (media), puertos 4000-4023 | 24 | 0 | 24 | ninguna aplicable (MNT-301 termina a las 08:10 y la alerta es a las 08:40) | Ausencia documentada |
+| PER02-A01 | MON-01 → 203.0.113.80:443 | 12 | 12 | 0 | MNT-401 | Total |
+| PER02-A02 | PC-VENTAS-01 → 198.51.100.90:8443 | 10 | 0 | 10 | ninguna | Ausencia documentada |
+| PER02-A03 | COPIAS-01 → SRV-ARCHIVOS:445 | 10 | 10 | 0 | MNT-402 | Total |
+
+## Comprobaciones adicionales (casos que requieren continuar)
+
+- **EV02-A02 (parcial):** (1) pedir al equipo de operaciones si existe una ampliación de MNT-201 al rango 3012-3023; (2) revisar en SRV-ERP los registros de aplicación y firewall de 08:25 para ver si hubo respuestas a esos puertos.
+- **EV02-A03 (sin cobertura):** (1) consultar con el responsable de PC-CONTAB-02 y de operaciones si la revisión de MNT-301 se repitió fuera de su horario; (2) revisar procesos y usuario activos en PC-CONTAB-02 a las 08:40 (EDR/logs del equipo).
+- **PER02-A02 (sin cobertura):** (1) identificar el proceso o la aplicación de PC-VENTAS-01 que contacta cada 180 s a 198.51.100.90:8443 (EDR, proxy, DNS); (2) consultar reputación e historial de ese destino externo y comprobar si hay otros equipos que lo contacten.
+
+# 3.5 Comunicación de hallazgos
+
+En todos los casos distinguimos tres planos: lo que **se observa** (SYN iniciales), lo que **se interpreta** (patrón y contexto) y lo que **no puede saberse** con estos datos (qué proceso lo generó, si hubo respuesta o conexión establecida). Una autorización que coincide permite hablar de actividad compatible con una tarea prevista, no identifica el proceso que la ejecutó; y la periodicidad indica posible automatización, no mando y control.
+
+## EV02-A01: SCAN-01 → SRV-WEB (cobertura total)
+
+- **Observación verificable.** Entre las 08:10:02.000 y las 08:10:15.800 UTC, SCAN-01 (10.40.1.20) envió 24 SYN a 24 puertos distintos y consecutivos (2000-2023) de SRV-WEB (10.40.2.10, criticidad alta). Evidencias: R00050-R00054 y R00056-R00074.
+- **Interpretación.** Es el patrón que busca EV-02 (muchos puertos de un mismo destino en pocos segundos). El contexto lo hace compatible con una tarea prevista: el origen tiene rol de revisión técnica y MNT-101 (puertos 2000-2011) y MNT-102 (puertos 2012-2023) autorizan ese origen, destino, protocolo y horario (08:10-08:11 UTC). Los 24 registros quedan cubiertos (12 por MNT-101 y 12 por MNT-102).
+- **Decisión provisional.** Puede explicarse con la información disponible: actividad compatible con la revisión técnica autorizada.
+- **Pendiente.** Los datos no demuestran que fuera la herramienta de revisión la que lo originó, ni que los puertos respondieran. Basta con que operaciones confirme la ejecución de la tarea, sin necesidad de ampliar la investigación.
+
+## EV02-A02: SOPORTE-01 → SRV-ERP (cobertura parcial)
+
+- **Observación verificable.** Entre las 08:25:02.000 y las 08:25:13.500 UTC, SOPORTE-01 (10.40.1.21) envió 24 SYN a los puertos 3000-3023 de SRV-ERP (10.40.2.20, criticidad alta). Evidencias: R00139-R00140, R00142-R00147 y R00149-R00164.
+- **Interpretación.** MNT-201 (prueba acotada de conectividad, 08:25-08:26 UTC) solo autoriza los puertos 3000-3011. Quedan cubiertos 12 registros (R00139-R00140, R00142-R00147 y R00149-R00152) y 12 sin cobertura documentada (R00153-R00164, puertos 3012-3023). El patrón es el mismo de un barrido de 24 puertos, y la autorización solo explica la primera mitad. Puede ser una prueba que superó su alcance, o una ampliación no registrada, pero los datos no permiten decidir cuál.
+- **Decisión provisional.** Requiere continuar la investigación: la mitad de la actividad no está respaldada y el destino es crítico.
+- **Pendiente.** (1) Preguntar a operaciones si existe una ampliación de MNT-201 hasta el puerto 3023. (2) Revisar en SRV-ERP los registros de firewall y aplicación de las 08:25 UTC para ver si esos puertos respondieron.
+
+## EV02-A03: PC-CONTAB-02 → SRV-ARCHIVOS (sin cobertura documentada)
+
+- **Observación verificable.** Entre las 08:40:01.000 y las 08:40:14.800 UTC, PC-CONTAB-02 (10.40.1.11) envió 24 SYN a los puertos 4000-4023 de SRV-ARCHIVOS (10.40.2.30, criticidad media). Evidencias: R00217-R00240.
+- **Interpretación.** Ninguno de los 24 registros está cubierto. MNT-301 coincide en origen, destino, protocolo y rango de puertos (4000-4023), pero solo vale de 08:00 a 08:10 UTC y esta actividad ocurre a las 08:40, así que no aplica. Además el origen es un puesto de contabilidad, no un equipo de revisión técnica. La coincidencia exacta con una autorización caducada es una pista (¿se repitió la revisión fuera de hora?), pero no prueba nada.
+- **Decisión provisional.** Requiere continuar la investigación. No se confirma un ataque: falta contexto, no hay evidencia de conexión establecida.
+- **Pendiente.** (1) Consultar con el responsable del equipo y con operaciones si la revisión de MNT-301 se repitió fuera del horario autorizado. (2) Revisar procesos y usuario activos en PC-CONTAB-02 a las 08:40 UTC (EDR o logs locales).
+
+## PER02-A01: MON-01 → 203.0.113.80:443 (cobertura total)
+
+- **Observación verificable.** Entre las 09:00:00 y las 09:22:00 UTC, MON-01 (10.40.1.30, monitorización) inició 12 contactos al puerto 443 de 203.0.113.80, un destino externo ficticio no inventariado, con intervalos de exactamente 120 s (CV = 0). Evidencias: R00349, R00356, R00369, R00382, R00396, R00407, R00422, R00425, R00432, R00442, R00452 y R00463.
+- **Interpretación.** La regularidad sugiere un proceso automático. MNT-401 (comprobación periódica de disponibilidad, 08:55-09:30 UTC, puerto 443) cubre los 12 registros y el rol del origen es coherente.
+- **Decisión provisional.** Puede explicarse con la información disponible: contactos periódicos compatibles con la comprobación de disponibilidad autorizada.
+- **Pendiente.** No se identifica el proceso concreto ni se observa respuesta; si se quisiera cerrar, bastaría con confirmar con operaciones que MON-01 ejecuta esa comprobación.
+
+## PER02-A02: PC-VENTAS-01 → 198.51.100.90:8443 (sin cobertura documentada)
+
+- **Observación verificable.** Entre las 09:05:00 y las 09:32:00 UTC, PC-VENTAS-01 (10.40.1.31, puesto de ventas) inició 10 contactos al puerto 8443 de 198.51.100.90, destino externo ficticio no inventariado, a intervalos de exactamente 180 s (CV = 0). Evidencias: R00376, R00397, R00414, R00426, R00436, R00453, R00468, R00486, R00492 y R00501.
+- **Interpretación.** Una periodicidad perfecta en un puesto de usuario hacia un destino externo sin inventariar y sin autorización es el caso que más justifica una revisión. Aun así la regularidad solo indica automatización: puede ser una aplicación legítima (actualización, sincronización, agente corporativo) y estos datos no incluyen respuestas, DNS ni contenido, por lo que **no se puede afirmar comunicación de mando y control**.
+- **Decisión provisional.** Requiere continuar la investigación.
+- **Pendiente.** (1) Identificar el proceso o aplicación de PC-VENTAS-01 que contacta cada 180 s ese destino (EDR, proxy, DNS). (2) Consultar la reputación e historial de 198.51.100.90 y comprobar si otros equipos lo contactan.
+
+## PER02-A03: COPIAS-01 → SRV-ARCHIVOS:445 (cobertura total)
+
+- **Observación verificable.** Entre las 09:10:00 y las 09:28:01 UTC, COPIAS-01 (10.40.1.32, copias programadas, criticidad alta) inició 10 contactos al puerto 445 de SRV-ARCHIVOS, con intervalos de entre 117 y 124 s (media 120,1 s, CV = 0,021). Evidencias: R00408, R00421, R00427, R00431, R00443, R00454, R00462, R00472, R00487 y R00490.
+- **Interpretación.** El patrón es casi periódico, con una pequeña variación. MNT-402 (verificación de acceso al servidor de archivos, 09:05-09:35 UTC, puerto 445) cubre los 10 registros y el rol del origen encaja.
+- **Decisión provisional.** Puede explicarse con la información disponible: contactos periódicos compatibles con la verificación autorizada.
+- **Pendiente.** No se identifica el proceso; sin respuestas ni datos de aplicación no se puede asegurar que fuera la tarea de copia.
+
+## Observación adicional: contactos en el límite de ventana (sin alerta)
+
+PC-CONTAB-01 (10.40.1.10) contactó 24 puertos consecutivos (5000-5023) de SRV-PRUEBAS (10.40.2.40, criticidad baja) entre las 08:50:15.000 y las 08:50:26.500 UTC, a un ritmo de un puerto cada 0,5 s (R00287-R00310). EV-02 no lo señala porque el límite de ventana de las 08:50:20 lo reparte en 10 y 14 puertos. No es una alerta de la regla, pero el patrón es el mismo que los tres casos anteriores y conviene verificarlo: no consta ninguna autorización para ese origen y destino, aunque el destino es un servidor de pruebas de criticidad baja.
+
+## Recomendaciones
+
+1. Resolver primero los tres casos abiertos por orden de criticidad del destino: EV02-A02 (SRV-ERP, criticidad alta), PER02-A02 (destino externo sin inventariar) y EV02-A03.
+2. Registrar las autorizaciones con su alcance exacto (puertos y horario) y vincular el responsable, para poder cerrar casos parciales como EV02-A02.
+3. Complementar EV-02 con ventanas deslizantes, o ejecutarla con un desfase de 10 s, para no perder patrones que cruzan el límite de una ventana fija, como el de las 08:50.
+4. Añadir a la captura respuestas TCP, DNS y datos de proceso para poder distinguir intentos de conexiones establecidas.
+
+```{r grafico-cobertura}
+bind_rows(ev02_evid_cov, per02_evid_cov) %>%
+  count(id_alerta, cubierto) %>%
+  ggplot(aes(x = id_alerta, y = n, fill = cubierto)) +
+  geom_col() +
+  scale_fill_manual(values = c(SI = "steelblue", NO = "firebrick"), name = "Cubierto") +
+  labs(x = NULL, y = "Registros", title = "Cobertura documentada por alerta") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+El gráfico resume cuántos registros de cada alerta tienen cobertura; destaca EV02-A02 (parcial), EV02-A03 y PER02-A02 (sin cobertura) como los casos que requieren seguimiento.
+
+# Exportación de resultados
+
+```{r exportar}
+# PER02.csv
+per02_alertas %>%
+  transmute(id_alerta, regla, ip_origen, ip_destino, puerto_destino, protocolo,
+            n_registros, media_s, mediana_s, min_s, max_s, sd_s, cv,
+            primera_obs = formato_iso(primera_obs), ultima_obs = formato_iso(ultima_obs),
+            id_registros) %>%
+  write_csv(file.path(dir_resultados, "PER02.csv"), na = "NA")
+
+# Evidencias_EV02s.csv y Evidencias_PER02.csv
+exportar_evid <- function(evid_cov, ruta) {
+  evid_cov %>%
+    mutate(fecha_hora = formato_iso(fecha_hora)) %>%
+    select(id_alerta, all_of(campos_orig), cubierto, autorizaciones_aplicables) %>%
+    write_csv(ruta, na = "NA")
+}
+exportar_evid(ev02_evid_cov,  file.path(dir_resultados, "Evidencias_EV02s.csv"))
+exportar_evid(per02_evid_cov, file.path(dir_resultados, "Evidencias_PER02.csv"))
+
+list.files(dir_resultados)   # deben aparecer los 4 CSV solicitados + 2 intermedios
+```

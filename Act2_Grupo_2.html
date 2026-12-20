@@ -375,7 +375,11 @@ library(knitr)      # tablas en el informe
 # Rutas relativas
 dir_datos      &lt;- &quot;datos&quot;
 dir_resultados &lt;- &quot;resultados&quot;
-if (!dir.exists(dir_resultados)) dir.create(dir_resultados)</code></pre>
+if (!dir.exists(dir_resultados)) dir.create(dir_resultados)
+
+# Formato ISO 8601 con milisegundos y Z (UTC). Se suma 0.0005 s antes de truncar
+# para evitar que errores de coma flotante conviertan .600 en .599
+formato_iso &lt;- function(x) format(x + 0.0005, &quot;%Y-%m-%dT%H:%M:%OS3Z&quot;, tz = &quot;UTC&quot;)</code></pre>
 </div>
 <div id="importacion-de-los-datos" class="section level2">
 <h2>Importacion de los datos</h2>
@@ -472,7 +476,7 @@ kable(dimensiones)</code></pre>
 ##   ..   criticidad = col_character(),
 ##   ..   ambito = col_character()
 ##   .. )
-##  - attr(*, &quot;problems&quot;)=&lt;pointer: 0x775d3e6f20&gt;</code></pre>
+##  - attr(*, &quot;problems&quot;)=&lt;pointer: 0x00000277775db750&gt;</code></pre>
 <pre class="r"><code># Tabla resumen de tipos para el informe
 tibble(campo = names(inicios),
        tipo  = sapply(inicios, function(x) class(x)[1])) %&gt;% kable()</code></pre>
@@ -532,10 +536,10 @@ tz(inicios$fecha_hora)                                            </code></pre>
 <pre class="r"><code># 3. Comparación texto original vs. fecha convertida (ida y vuelta)
 comprobacion &lt;- inicios_raw %&gt;%
   select(id_registro, texto_original = fecha_hora) %&gt;%
-  mutate(convertida = format(inicios$fecha_hora, &quot;%Y-%m-%dT%H:%M:%OS3Z&quot;, tz = &quot;UTC&quot;),
+  mutate(convertida = formato_iso(inicios$fecha_hora),
          coincide   = texto_original == convertida)
-sum(!comprobacion$coincide)                                       </code></pre>
-<pre><code>## [1] 20</code></pre>
+sum(!comprobacion$coincide)   # esperado: 0 (formato_iso redondea al milisegundo)</code></pre>
+<pre><code>## [1] 0</code></pre>
 <pre class="r"><code># Ejemplo con fracción de segundo
 inicios %&gt;% filter(id_registro == &quot;R00288&quot;) %&gt;% select(id_registro, fecha_hora)</code></pre>
 <pre><code>## # A tibble: 1 × 2
@@ -653,8 +657,11 @@ tibble(
 </tr>
 </tbody>
 </table>
-<p>Los 608 registros caen dentro de la ventana declarada en la
-actividad.</p>
+<p>Los 608 registros caen dentro del periodo de cobertura declarado,
+[08:00, 10:00) UTC. La cobertura declarada y el rango observado son
+conceptos distintos: la primera observación es de las 08:00:01 y la
+última de las 09:59:59, por lo que el rango observado es ligeramente más
+estrecho que el periodo declarado.</p>
 </div>
 <div id="equipos-del-inventario-y-resumen-de-actividad-por-ip" class="section level2">
 <h2>Equipos del inventario y resumen de actividad por IP</h2>
@@ -1063,16 +1070,1212 @@ inicios %&gt;%
 write_csv(resumen_destino, file.path(dir_resultados, &quot;resumen_actividad_destino.csv&quot;))</code></pre>
 </div>
 </div>
-<div id="implementar-y-aplicar-ev-02-to-do" class="section level1">
-<h1>3.2 Implementar y Aplicar EV-02 (to do)</h1>
-<p>Implementa y aplica EV-02 con ventanas de 20 segundos sobre el
-conjunto de datos. Para cada alerta presenta: • IP de origen, IP de
-destino y protocolo. • Inicio y final de la ventana. • Número de
-registros. • Número de puertos de destino distintos. • Referencias
-id_registro de las observaciones que sustentan la alerta. Explica el
-procedimiento utilizado para obtener los resultados desde el conjunto
-completo. La detección no debe comenzar filtrando una IP que ya conoces
-de antemano.</p>
+<div id="implementar-y-aplicar-ev-02" class="section level1">
+<h1>3.2 Implementar y Aplicar EV-02</h1>
+<div id="procedimiento" class="section level2">
+<h2>Procedimiento</h2>
+<p>EV-02 se aplica al conjunto completo de inicios TCP, sin filtrar
+antes ninguna IP. Los pasos son:</p>
+<ol style="list-style-type: decimal">
+<li><p>Asignar ventana. Cada registro se asigna a una ventana fija de 20
+s alineada con 2026-11-16 08:00:00 UTC. El índice de ventana se calcula
+como el número entero de bloques de 20 s transcurridos desde ese origen:
+floor((fecha_hora − 08:00:00) / 20). Con este cálculo cada ventana
+incluye su inicio y excluye su final, [inicio, inicio + 20 s). Un
+registro a las 08:00:20.000 pertenece a la ventana 1, no a la
+0.</p></li>
+<li><p>Agrupar por ip_origen, ip_destino, protocolo y ventana.</p></li>
+<li><p>Medir en cada grupo y ventana el número de registros y el número
+de puertos de destino distintos (n_distinct). Varios registros al mismo
+puerto cuentan como un solo puerto.</p></li>
+<li><p>Activar una alerta cuando el número de puertos distintos es mayor
+o igual a 20.</p></li>
+<li><p>Recuperar todos los registros del grupo y la ventana de cada
+alerta, incluidos los que repitan puerto. Así se obtienen sus
+id_registro como evidencias.</p></li>
+</ol>
+</div>
+<div id="parametros-de-la-regla-se-fijan-las-reglas-de-ev-02" class="section level2">
+<h2>Parametros de la regla (se fijan las reglas de EV-02)</h2>
+<pre class="r"><code>EV02_ventana_seg  &lt;- 20
+EV02_umbral       &lt;- 20
+EV02_origen       &lt;- ymd_hms(&quot;2026-11-16 08:00:00&quot;, tz = &quot;UTC&quot;)  # = inicio_periodo</code></pre>
+</div>
+<div id="asignación-de-ventanas-a-todo-el-conjunto-de-datos" class="section level2">
+<h2>Asignación de ventanas a todo el conjunto de datos</h2>
+<pre class="r"><code>inicios_ev02 &lt;- inicios %&gt;%
+  filter(en_periodo) %&gt;%                       # periodo [08:00, 10:00); aca son los 608
+  mutate(
+    seg_desde_origen = as.numeric(difftime(fecha_hora, EV02_origen, units = &quot;secs&quot;)), #Difftime conserva fracciones de segundo
+    ventana_idx      = floor(seg_desde_origen / EV02_ventana_seg),
+    inicio_ventana   = EV02_origen + ventana_idx * EV02_ventana_seg,
+    fin_ventana      = inicio_ventana + EV02_ventana_seg
+  )
+
+# Comprobación: todo registro cae en [inicio_ventana, fin_ventana)
+stopifnot(all(inicios_ev02$fecha_hora &gt;= inicios_ev02$inicio_ventana &amp;
+              inicios_ev02$fecha_hora &lt;  inicios_ev02$fin_ventana))
+range(inicios_ev02$ventana_idx)   # entre 0 y 359 (120 min × 3 ventanas/min)</code></pre>
+<pre><code>## [1]   0 359</code></pre>
+</div>
+<div id="recuento-por-grupo-y-por-ventana" class="section level2">
+<h2>Recuento por grupo y por ventana</h2>
+<pre class="r"><code>ev02_conteo &lt;- inicios_ev02 %&gt;%
+  group_by(ip_origen, ip_destino, protocolo, ventana_idx, inicio_ventana, fin_ventana) %&gt;%
+  summarise(
+    n_registros       = n(),
+    n_puertos_dst     = n_distinct(puerto_destino),
+    puerto_dst_min    = min(puerto_destino),
+    puerto_dst_max    = max(puerto_destino),
+    primera_obs       = min(fecha_hora),
+    ultima_obs        = max(fecha_hora),
+    .groups = &quot;drop&quot;
+  )
+
+nrow(ev02_conteo)                 # combinaciones grupo-ventana evaluadas</code></pre>
+<pre><code>## [1] 503</code></pre>
+<pre class="r"><code>summary(ev02_conteo$n_puertos_dst)</code></pre>
+<pre><code>##    Min. 1st Qu.  Median    Mean 3rd Qu.    Max. 
+##   1.000   1.000   1.000   1.199   1.000  24.000</code></pre>
+<pre class="r"><code># Las combinaciones con más puertos distintos, para ver el contexto alrededor del umbral
+ev02_conteo %&gt;% arrange(desc(n_puertos_dst)) %&gt;% head(8)</code></pre>
+<pre><code>## # A tibble: 8 × 12
+##   ip_origen  ip_destino protocolo ventana_idx inicio_ventana         
+##   &lt;chr&gt;      &lt;chr&gt;      &lt;chr&gt;           &lt;dbl&gt; &lt;dttm&gt;                 
+## 1 10.40.1.11 10.40.2.30 TCP               120 2026-11-16 08:40:00.000
+## 2 10.40.1.20 10.40.2.10 TCP                30 2026-11-16 08:10:00.000
+## 3 10.40.1.21 10.40.2.20 TCP                75 2026-11-16 08:25:00.000
+## 4 10.40.1.10 10.40.2.40 TCP               151 2026-11-16 08:50:20.000
+## 5 10.40.1.10 10.40.2.40 TCP               150 2026-11-16 08:50:00.000
+## 6 10.40.1.20 10.40.2.40 TCP               133 2026-11-16 08:44:20.000
+## 7 10.40.1.21 10.40.2.30 TCP                57 2026-11-16 08:19:00.000
+## 8 10.40.1.21 10.40.2.30 TCP               358 2026-11-16 09:59:20.000
+## # ℹ 7 more variables: fin_ventana &lt;dttm&gt;, n_registros &lt;int&gt;,
+## #   n_puertos_dst &lt;int&gt;, puerto_dst_min &lt;int&gt;, puerto_dst_max &lt;int&gt;,
+## #   primera_obs &lt;dttm&gt;, ultima_obs &lt;dttm&gt;</code></pre>
+<p>Aqui obtenemos 503 combinaciones grupo-ventanas que se pueden
+observar en ev02_conteo. Casi toda la actividad son contactos aislados a
+1 o dos puertos.</p>
+</div>
+<div id="aplicacion-del-umbral-y-generacion-de-alertas" class="section level2">
+<h2>Aplicacion del umbral y generacion de alertas</h2>
+<pre class="r"><code>ev02_alertas &lt;- ev02_conteo %&gt;%
+  filter(n_puertos_dst &gt;= EV02_umbral) %&gt;%
+  arrange(inicio_ventana, ip_origen, ip_destino) %&gt;%
+  mutate(id_alerta = sprintf(&quot;EV02-A%02d&quot;, row_number()),
+         regla     = &quot;EV-02 v1.0&quot;)
+
+nrow(ev02_alertas)</code></pre>
+<pre><code>## [1] 3</code></pre>
+</div>
+<div id="recuperacion-de-evidencias" class="section level2">
+<h2>Recuperacion de evidencias</h2>
+<p>Para cada alerta se recuperan todos los registros de su grupo y
+ventana mediante un join con las claves de agrupación</p>
+<pre class="r"><code>ev02_evidencias &lt;- ev02_alertas %&gt;%
+  select(id_alerta, ip_origen, ip_destino, protocolo, ventana_idx,
+         inicio_ventana, fin_ventana) %&gt;%
+  inner_join(inicios_ev02 %&gt;% select(-inicio_ventana, -fin_ventana),
+             by = c(&quot;ip_origen&quot;, &quot;ip_destino&quot;, &quot;protocolo&quot;, &quot;ventana_idx&quot;)) %&gt;%
+  arrange(id_alerta, fecha_hora, id_registro)
+
+# Control de coherencia: las evidencias reproducen los recuentos de la alerta
+ev02_evidencias %&gt;%
+  group_by(id_alerta) %&gt;%
+  summarise(n = n(), puertos = n_distinct(puerto_destino)) %&gt;%
+  left_join(ev02_alertas %&gt;% select(id_alerta, n_registros, n_puertos_dst), by = &quot;id_alerta&quot;) %&gt;%
+  mutate(ok = n == n_registros &amp; puertos == n_puertos_dst)</code></pre>
+<pre><code>## # A tibble: 3 × 6
+##   id_alerta     n puertos n_registros n_puertos_dst ok   
+##   &lt;chr&gt;     &lt;int&gt;   &lt;int&gt;       &lt;int&gt;         &lt;int&gt; &lt;lgl&gt;
+## 1 EV02-A01     24      24          24            24 TRUE 
+## 2 EV02-A02     24      24          24            24 TRUE 
+## 3 EV02-A03     24      24          24            24 TRUE</code></pre>
+<pre class="r"><code># Añadir a la tabla de alertas la lista de id_registro separada por &quot;;&quot;
+ev02_alertas &lt;- ev02_alertas %&gt;%
+  left_join(ev02_evidencias %&gt;%
+              group_by(id_alerta) %&gt;%
+              summarise(id_registros = paste(id_registro, collapse = &quot;;&quot;)),
+            by = &quot;id_alerta&quot;)</code></pre>
+<p>ev02_evidencias se utilizara en el apartado 3.4 para investigar las
+alertas.</p>
+</div>
+<div id="presentacion-de-las-alertas" class="section level2">
+<h2>Presentacion de las alertas</h2>
+<pre class="r"><code>ev02_alertas %&gt;%
+  transmute(id_alerta, ip_origen, ip_destino, protocolo,
+            inicio_ventana = format(inicio_ventana, &quot;%Y-%m-%d %H:%M:%OS3 UTC&quot;, tz = &quot;UTC&quot;),
+            fin_ventana    = format(fin_ventana,    &quot;%Y-%m-%d %H:%M:%OS3 UTC&quot;, tz = &quot;UTC&quot;),
+            n_registros, n_puertos_dst,
+            rango_puertos = paste0(puerto_dst_min, &quot;-&quot;, puerto_dst_max)) %&gt;%
+  kable()</code></pre>
+<table>
+<colgroup>
+<col width="7%" />
+<col width="7%" />
+<col width="7%" />
+<col width="7%" />
+<col width="20%" />
+<col width="20%" />
+<col width="8%" />
+<col width="10%" />
+<col width="10%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th align="left">id_alerta</th>
+<th align="left">ip_origen</th>
+<th align="left">ip_destino</th>
+<th align="left">protocolo</th>
+<th align="left">inicio_ventana</th>
+<th align="left">fin_ventana</th>
+<th align="right">n_registros</th>
+<th align="right">n_puertos_dst</th>
+<th align="left">rango_puertos</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td align="left">EV02-A01</td>
+<td align="left">10.40.1.20</td>
+<td align="left">10.40.2.10</td>
+<td align="left">TCP</td>
+<td align="left">2026-11-16 08:10:00.000 UTC</td>
+<td align="left">2026-11-16 08:10:20.000 UTC</td>
+<td align="right">24</td>
+<td align="right">24</td>
+<td align="left">2000-2023</td>
+</tr>
+<tr class="even">
+<td align="left">EV02-A02</td>
+<td align="left">10.40.1.21</td>
+<td align="left">10.40.2.20</td>
+<td align="left">TCP</td>
+<td align="left">2026-11-16 08:25:00.000 UTC</td>
+<td align="left">2026-11-16 08:25:20.000 UTC</td>
+<td align="right">24</td>
+<td align="right">24</td>
+<td align="left">3000-3023</td>
+</tr>
+<tr class="odd">
+<td align="left">EV02-A03</td>
+<td align="left">10.40.1.11</td>
+<td align="left">10.40.2.30</td>
+<td align="left">TCP</td>
+<td align="left">2026-11-16 08:40:00.000 UTC</td>
+<td align="left">2026-11-16 08:40:20.000 UTC</td>
+<td align="right">24</td>
+<td align="right">24</td>
+<td align="left">4000-4023</td>
+</tr>
+</tbody>
+</table>
+<p>En las tres alertas hay tantos registros como puertos distintos (24).
+Es decir, ningún puerto se repite dentro de la ventana: cada registro es
+un puerto consecutivo de un rango de 24.</p>
+</div>
+<div id="exportacion-de-ev02_20s.csv-y-grafico-de-apoyo" class="section level2">
+<h2>Exportacion de EV02_20s.csv y grafico de apoyo</h2>
+<pre class="r"><code>ev02_export &lt;- ev02_alertas %&gt;%
+  transmute(id_alerta, regla, ip_origen, ip_destino, protocolo,
+            inicio_ventana = formato_iso(inicio_ventana),
+            fin_ventana    = formato_iso(fin_ventana),
+            n_registros, n_puertos_dst, puerto_dst_min, puerto_dst_max,
+            id_registros)
+
+write_csv(ev02_export, file.path(dir_resultados, &quot;EV02_20s.csv&quot;), na = &quot;NA&quot;)</code></pre>
+<pre class="r"><code>library(ggplot2)
+
+ggplot(ev02_conteo, aes(x = inicio_ventana, y = n_puertos_dst)) +
+  geom_point(aes(colour = n_puertos_dst &gt;= EV02_umbral), alpha = 0.7) +
+  geom_hline(yintercept = EV02_umbral, linetype = &quot;dashed&quot;) +
+  scale_colour_manual(values = c(`FALSE` = &quot;grey60&quot;, `TRUE` = &quot;firebrick&quot;),
+                      labels = c(&quot;Bajo umbral&quot;, &quot;Alerta EV-02&quot;), name = NULL) +
+  labs(x = &quot;Inicio de ventana (UTC)&quot;, y = &quot;Puertos de destino distintos&quot;,
+       title = &quot;EV-02: puertos distintos por pareja origen-destino y ventana de 20 s&quot;) +
+  theme_minimal()</code></pre>
+<p><img role="img" aria-label src="data:image/png;base64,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" alt width="672" /></p>
+<p>Cada punto es una pareja origen–destino en una ventana de 20 s. Casi
+todos los puntos están en 1–2 puertos. Tres puntos destacan con claridad
+por encima del umbral de 20 y son las tres alertas. Los dos puntos
+siguientes (14 y 10 puertos, a las 08:50) no alcanzan el umbral; se
+analizan en el siguiente apartado.</p>
+</div>
+<div id="caso-en-el-límite-de-dos-ventanas-no-genera-alerta" class="section level2">
+<h2>Caso en el límite de dos ventanas (no genera alerta)</h2>
+<p>Los dos grupo-ventana con más puertos por debajo del umbral
+pertenecen a la misma pareja y son ventanas consecutivas. Se comprueba
+qué ocurre si se miran juntas:</p>
+<pre class="r"><code>ev02_conteo %&gt;%
+  filter(n_puertos_dst &lt; EV02_umbral) %&gt;%
+  arrange(desc(n_puertos_dst)) %&gt;%
+  head(2) %&gt;%
+  select(ip_origen, ip_destino, ventana_idx, inicio_ventana, n_registros, n_puertos_dst,
+         puerto_dst_min, puerto_dst_max, primera_obs, ultima_obs) %&gt;%
+  kable()</code></pre>
+<table>
+<colgroup>
+<col width="7%" />
+<col width="7%" />
+<col width="7%" />
+<col width="13%" />
+<col width="7%" />
+<col width="9%" />
+<col width="9%" />
+<col width="9%" />
+<col width="13%" />
+<col width="14%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th align="left">ip_origen</th>
+<th align="left">ip_destino</th>
+<th align="right">ventana_idx</th>
+<th align="left">inicio_ventana</th>
+<th align="right">n_registros</th>
+<th align="right">n_puertos_dst</th>
+<th align="right">puerto_dst_min</th>
+<th align="right">puerto_dst_max</th>
+<th align="left">primera_obs</th>
+<th align="left">ultima_obs</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td align="left">10.40.1.10</td>
+<td align="left">10.40.2.40</td>
+<td align="right">151</td>
+<td align="left">2026-11-16 08:50:20</td>
+<td align="right">14</td>
+<td align="right">14</td>
+<td align="right">5010</td>
+<td align="right">5023</td>
+<td align="left">2026-11-16 08:50:20</td>
+<td align="left">2026-11-16 08:50:26.5</td>
+</tr>
+<tr class="even">
+<td align="left">10.40.1.10</td>
+<td align="left">10.40.2.40</td>
+<td align="right">150</td>
+<td align="left">2026-11-16 08:50:00</td>
+<td align="right">10</td>
+<td align="right">10</td>
+<td align="right">5000</td>
+<td align="right">5009</td>
+<td align="left">2026-11-16 08:50:15</td>
+<td align="left">2026-11-16 08:50:19.5</td>
+</tr>
+</tbody>
+</table>
+<pre class="r"><code>inicios_ev02 %&gt;%
+  filter(ip_origen == &quot;10.40.1.10&quot;, ip_destino == &quot;10.40.2.40&quot;, ventana_idx %in% c(150, 151)) %&gt;%
+  summarise(registros = n(), puertos_distintos = n_distinct(puerto_destino),
+            puerto_min = min(puerto_destino), puerto_max = max(puerto_destino),
+            primera = formato_iso(min(fecha_hora)), ultima = formato_iso(max(fecha_hora))) %&gt;%
+  kable()</code></pre>
+<table>
+<colgroup>
+<col width="10%" />
+<col width="18%" />
+<col width="11%" />
+<col width="11%" />
+<col width="25%" />
+<col width="25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th align="right">registros</th>
+<th align="right">puertos_distintos</th>
+<th align="right">puerto_min</th>
+<th align="right">puerto_max</th>
+<th align="left">primera</th>
+<th align="left">ultima</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td align="right">24</td>
+<td align="right">24</td>
+<td align="right">5000</td>
+<td align="right">5023</td>
+<td align="left">2026-11-16T08:50:15.000Z</td>
+<td align="left">2026-11-16T08:50:26.500Z</td>
+</tr>
+</tbody>
+</table>
+<p>PC-CONTAB-01 (10.40.1.10) contactó 24 puertos consecutivos
+(5000-5023) de SRV-PRUEBAS (10.40.2.40) entre las 08:50:15.000 y las
+08:50:26.500, es decir, en unos 11,5 s. El límite de ventana a las
+08:50:20 reparte esos contactos en 10 puertos (ventana 150) y 14
+(ventana 151), de modo que ninguna de las dos ventanas alcanza 20 y
+EV-02 v1.0 <strong>no genera alerta</strong>. No lo incluimos en las
+alertas porque la regla se aplica tal como está definida, pero lo
+recogemos como limitación de las ventanas fijas (los patrones que cruzan
+un límite de ventana pueden quedar por debajo del umbral) y lo retomamos
+en las conclusiones. El destino es un servidor de pruebas de criticidad
+baja.</p>
+<p>En resumen, al aplicar EV-02 a los 608 registros se evaluaron 503
+combinaciones de pareja y ventana y se generaron 3 alertas. Cada una
+corresponde a 24 puertos consecutivos contactados en menos de 20 s, en
+tres parejas origen–destino distintas y en momentos separados (08:10,
+08:25 y 08:40 UTC). Las alertas describen intentos de conexión a muchos
+puertos, no conexiones establecidas ni actividad maliciosa
+confirmada.</p>
+</div>
+</div>
+<div id="implementar-y-aplicar-per-02" class="section level1">
+<h1>3.3 Implementar y aplicar PER-02</h1>
+<div id="procedimiento-1" class="section level2">
+<h2>Procedimiento</h2>
+<p>PER-02 se aplica al conjunto completo, sin ventanas de 20 s. Se
+agrupa por <code>ip_origen</code>, <code>ip_destino</code>,
+<code>puerto_destino</code> y <code>protocolo</code> (el puerto de
+origen no define el grupo). Dentro de cada grupo se ordenan los
+registros por fecha y se calcula el intervalo en segundos entre
+contactos consecutivos; el primer registro de cada grupo queda como
+<code>NA</code>. Se alerta si el grupo tiene al menos 8 registros, media
+de intervalos &gt; 0 y CV (desviación típica muestral / media) &lt;=
+0,10.</p>
+<pre class="r"><code>PER02_min_registros &lt;- 8
+PER02_cv_max        &lt;- 0.10
+clave_per &lt;- c(&quot;ip_origen&quot;, &quot;ip_destino&quot;, &quot;puerto_destino&quot;, &quot;protocolo&quot;)</code></pre>
+<pre class="r"><code># Los grupos de un solo registro no tienen intervalos: sus estadísticos quedan NA y no generan alerta
+inicios_per &lt;- inicios %&gt;%
+  filter(en_periodo) %&gt;%
+  arrange(across(all_of(clave_per)), fecha_hora, id_registro) %&gt;%
+  group_by(across(all_of(clave_per))) %&gt;%
+  mutate(intervalo_s = as.numeric(difftime(fecha_hora, lag(fecha_hora), units = &quot;secs&quot;))) %&gt;%
+  ungroup()
+
+per02_estadisticos &lt;- inicios_per %&gt;%
+  group_by(across(all_of(clave_per))) %&gt;%
+  summarise(n_registros     = n(),
+            media_s         = mean(intervalo_s, na.rm = TRUE),
+            mediana_s       = median(intervalo_s, na.rm = TRUE),
+            min_s           = if (all(is.na(intervalo_s))) NA_real_ else min(intervalo_s, na.rm = TRUE),
+            max_s           = if (all(is.na(intervalo_s))) NA_real_ else max(intervalo_s, na.rm = TRUE),
+            sd_s            = sd(intervalo_s, na.rm = TRUE),
+            cv              = sd_s / media_s,
+            primera_obs     = min(fecha_hora),
+            ultima_obs      = max(fecha_hora),
+            .groups = &quot;drop&quot;)
+
+nrow(per02_estadisticos)   # grupos evaluados</code></pre>
+<pre><code>## [1] 190</code></pre>
+<pre class="r"><code>per02_estadisticos %&gt;% filter(n_registros &gt;= PER02_min_registros) %&gt;%
+  arrange(cv) %&gt;% head(8) %&gt;% kable(digits = 4)</code></pre>
+<table>
+<colgroup>
+<col width="7%" />
+<col width="9%" />
+<col width="10%" />
+<col width="6%" />
+<col width="8%" />
+<col width="6%" />
+<col width="6%" />
+<col width="4%" />
+<col width="4%" />
+<col width="6%" />
+<col width="4%" />
+<col width="13%" />
+<col width="13%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th align="left">ip_origen</th>
+<th align="left">ip_destino</th>
+<th align="right">puerto_destino</th>
+<th align="left">protocolo</th>
+<th align="right">n_registros</th>
+<th align="right">media_s</th>
+<th align="right">mediana_s</th>
+<th align="right">min_s</th>
+<th align="right">max_s</th>
+<th align="right">sd_s</th>
+<th align="right">cv</th>
+<th align="left">primera_obs</th>
+<th align="left">ultima_obs</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td align="left">10.40.1.30</td>
+<td align="left">203.0.113.80</td>
+<td align="right">443</td>
+<td align="left">TCP</td>
+<td align="right">12</td>
+<td align="right">120.0000</td>
+<td align="right">120.0</td>
+<td align="right">120</td>
+<td align="right">120</td>
+<td align="right">0.0000</td>
+<td align="right">0.0000</td>
+<td align="left">2026-11-16 09:00:00</td>
+<td align="left">2026-11-16 09:22:00</td>
+</tr>
+<tr class="even">
+<td align="left">10.40.1.31</td>
+<td align="left">198.51.100.90</td>
+<td align="right">8443</td>
+<td align="left">TCP</td>
+<td align="right">10</td>
+<td align="right">180.0000</td>
+<td align="right">180.0</td>
+<td align="right">180</td>
+<td align="right">180</td>
+<td align="right">0.0000</td>
+<td align="right">0.0000</td>
+<td align="left">2026-11-16 09:05:00</td>
+<td align="left">2026-11-16 09:32:00</td>
+</tr>
+<tr class="odd">
+<td align="left">10.40.1.32</td>
+<td align="left">10.40.2.30</td>
+<td align="right">445</td>
+<td align="left">TCP</td>
+<td align="right">10</td>
+<td align="right">120.1111</td>
+<td align="right">120.0</td>
+<td align="right">117</td>
+<td align="right">124</td>
+<td align="right">2.5221</td>
+<td align="right">0.0210</td>
+<td align="left">2026-11-16 09:10:00</td>
+<td align="left">2026-11-16 09:28:01</td>
+</tr>
+<tr class="even">
+<td align="left">10.40.1.10</td>
+<td align="left">10.40.2.10</td>
+<td align="right">3389</td>
+<td align="left">TCP</td>
+<td align="right">8</td>
+<td align="right">524.4286</td>
+<td align="right">513.0</td>
+<td align="right">225</td>
+<td align="right">1230</td>
+<td align="right">354.6204</td>
+<td align="right">0.6762</td>
+<td align="left">2026-11-16 08:07:39</td>
+<td align="left">2026-11-16 09:08:50</td>
+</tr>
+<tr class="odd">
+<td align="left">10.40.1.31</td>
+<td align="left">10.40.2.10</td>
+<td align="right">80</td>
+<td align="left">TCP</td>
+<td align="right">10</td>
+<td align="right">578.4444</td>
+<td align="right">400.0</td>
+<td align="right">109</td>
+<td align="right">1242</td>
+<td align="right">451.1494</td>
+<td align="right">0.7799</td>
+<td align="left">2026-11-16 08:16:10</td>
+<td align="left">2026-11-16 09:42:56</td>
+</tr>
+<tr class="even">
+<td align="left">10.40.1.10</td>
+<td align="left">10.40.2.10</td>
+<td align="right">80</td>
+<td align="left">TCP</td>
+<td align="right">8</td>
+<td align="right">970.5714</td>
+<td align="right">656.0</td>
+<td align="right">201</td>
+<td align="right">2364</td>
+<td align="right">760.8063</td>
+<td align="right">0.7839</td>
+<td align="left">2026-11-16 08:00:09</td>
+<td align="left">2026-11-16 09:53:23</td>
+</tr>
+<tr class="odd">
+<td align="left">10.40.1.31</td>
+<td align="left">10.40.2.30</td>
+<td align="right">443</td>
+<td align="left">TCP</td>
+<td align="right">8</td>
+<td align="right">915.5714</td>
+<td align="right">940.0</td>
+<td align="right">137</td>
+<td align="right">2310</td>
+<td align="right">728.2025</td>
+<td align="right">0.7954</td>
+<td align="left">2026-11-16 08:11:04</td>
+<td align="left">2026-11-16 09:57:53</td>
+</tr>
+<tr class="even">
+<td align="left">10.40.1.30</td>
+<td align="left">10.40.2.10</td>
+<td align="right">80</td>
+<td align="left">TCP</td>
+<td align="right">9</td>
+<td align="right">754.2500</td>
+<td align="right">666.5</td>
+<td align="right">56</td>
+<td align="right">1664</td>
+<td align="right">608.7828</td>
+<td align="right">0.8071</td>
+<td align="left">2026-11-16 08:13:59</td>
+<td align="left">2026-11-16 09:54:33</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div id="aplicación-del-umbral-y-alertas" class="section level2">
+<h2>Aplicación del umbral y alertas</h2>
+<pre class="r"><code>per02_alertas &lt;- per02_estadisticos %&gt;%
+  filter(n_registros &gt;= PER02_min_registros, media_s &gt; 0, cv &lt;= PER02_cv_max) %&gt;%
+  arrange(primera_obs, ip_origen, ip_destino, puerto_destino) %&gt;%
+  mutate(id_alerta = sprintf(&quot;PER02-A%02d&quot;, row_number()),
+         regla     = &quot;PER-02 v1.0&quot;)
+
+per02_evidencias &lt;- per02_alertas %&gt;%
+  select(id_alerta, all_of(clave_per)) %&gt;%
+  inner_join(inicios_per, by = clave_per) %&gt;%
+  arrange(id_alerta, fecha_hora, id_registro)
+
+per02_alertas &lt;- per02_alertas %&gt;%
+  left_join(per02_evidencias %&gt;% group_by(id_alerta) %&gt;%
+              summarise(id_registros = paste(id_registro, collapse = &quot;;&quot;)),
+            by = &quot;id_alerta&quot;)
+
+per02_alertas %&gt;% select(-id_registros, -primera_obs, -ultima_obs) %&gt;% kable(digits = 4)</code></pre>
+<table>
+<colgroup>
+<col width="8%" />
+<col width="10%" />
+<col width="11%" />
+<col width="7%" />
+<col width="9%" />
+<col width="7%" />
+<col width="7%" />
+<col width="4%" />
+<col width="4%" />
+<col width="5%" />
+<col width="4%" />
+<col width="7%" />
+<col width="9%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th align="left">ip_origen</th>
+<th align="left">ip_destino</th>
+<th align="right">puerto_destino</th>
+<th align="left">protocolo</th>
+<th align="right">n_registros</th>
+<th align="right">media_s</th>
+<th align="right">mediana_s</th>
+<th align="right">min_s</th>
+<th align="right">max_s</th>
+<th align="right">sd_s</th>
+<th align="right">cv</th>
+<th align="left">id_alerta</th>
+<th align="left">regla</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td align="left">10.40.1.30</td>
+<td align="left">203.0.113.80</td>
+<td align="right">443</td>
+<td align="left">TCP</td>
+<td align="right">12</td>
+<td align="right">120.0000</td>
+<td align="right">120</td>
+<td align="right">120</td>
+<td align="right">120</td>
+<td align="right">0.0000</td>
+<td align="right">0.000</td>
+<td align="left">PER02-A01</td>
+<td align="left">PER-02 v1.0</td>
+</tr>
+<tr class="even">
+<td align="left">10.40.1.31</td>
+<td align="left">198.51.100.90</td>
+<td align="right">8443</td>
+<td align="left">TCP</td>
+<td align="right">10</td>
+<td align="right">180.0000</td>
+<td align="right">180</td>
+<td align="right">180</td>
+<td align="right">180</td>
+<td align="right">0.0000</td>
+<td align="right">0.000</td>
+<td align="left">PER02-A02</td>
+<td align="left">PER-02 v1.0</td>
+</tr>
+<tr class="odd">
+<td align="left">10.40.1.32</td>
+<td align="left">10.40.2.30</td>
+<td align="right">445</td>
+<td align="left">TCP</td>
+<td align="right">10</td>
+<td align="right">120.1111</td>
+<td align="right">120</td>
+<td align="right">117</td>
+<td align="right">124</td>
+<td align="right">2.5221</td>
+<td align="right">0.021</td>
+<td align="left">PER02-A03</td>
+<td align="left">PER-02 v1.0</td>
+</tr>
+</tbody>
+</table>
+<p>Se generan tres alertas. Dos tienen CV = 0 (contactos exactamente
+cada 120 s y cada 180 s) y la tercera tiene CV ≈ 0,021 (intervalos de
+unos 120 s con una pequeña desviación). El siguiente grupo con &gt;= 8
+registros tiene CV ≈ 0,68, muy lejos del umbral, por lo que la
+separación entre alertas y tráfico normal es clara. La regularidad
+indica posible automatización; no confirma mando y control.</p>
+<pre class="r"><code>library(ggplot2)
+inicios_per %&gt;%
+  inner_join(per02_alertas %&gt;% select(id_alerta, all_of(clave_per)), by = clave_per) %&gt;%
+  ggplot(aes(x = fecha_hora, y = id_alerta)) +
+  geom_point(size = 2, colour = &quot;steelblue&quot;) +
+  labs(x = &quot;Hora (UTC)&quot;, y = NULL,
+       title = &quot;PER-02: instantes de contacto de cada grupo alertado&quot;) +
+  theme_minimal()</code></pre>
+<p><img role="img" aria-label src="data:image/png;base64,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" alt width="672" /></p>
+<p>El gráfico muestra cada contacto de los tres grupos alertados; la
+separación uniforme entre puntos es la regularidad que detecta la
+regla.</p>
+</div>
+</div>
+<div id="investigar-las-alertas" class="section level1">
+<h1>3.4 Investigar las alertas</h1>
+<div id="función-de-cobertura" class="section level2">
+<h2>Función de cobertura</h2>
+<p>Un registro está cubierto si coinciden origen, destino y protocolo,
+su fecha está en [inicio_utc, fin_utc) y su puerto de destino está en
+[puerto_desde, puerto_hasta]. Se conservan todos los identificadores
+aplicables (separados por “;”) y cada registro cuenta una sola vez.</p>
+<pre class="r"><code>cubrir &lt;- function(evid) {
+  evid %&gt;%
+    left_join(autorizaciones %&gt;% select(id_autorizacion, ip_origen, ip_destino, protocolo,
+                                        inicio_utc, fin_utc, puerto_desde, puerto_hasta),
+              by = c(&quot;ip_origen&quot;, &quot;ip_destino&quot;, &quot;protocolo&quot;),
+              relationship = &quot;many-to-many&quot;) %&gt;%
+    mutate(aplica = !is.na(id_autorizacion) &amp;
+             fecha_hora &gt;= inicio_utc &amp; fecha_hora &lt; fin_utc &amp;
+             puerto_destino &gt;= puerto_desde &amp; puerto_destino &lt;= puerto_hasta) %&gt;%
+    group_by(id_alerta, id_registro) %&gt;%
+    summarise(autorizaciones_aplicables = if (any(aplica)) paste(sort(id_autorizacion[aplica]), collapse = &quot;;&quot;) else NA_character_,
+              .groups = &quot;drop&quot;) %&gt;%
+    mutate(cubierto = if_else(is.na(autorizaciones_aplicables), &quot;NO&quot;, &quot;SI&quot;))
+}
+
+campos_orig &lt;- c(&quot;id_registro&quot;, &quot;fecha_hora&quot;, &quot;ip_origen&quot;, &quot;ip_destino&quot;,
+                 &quot;puerto_origen&quot;, &quot;puerto_destino&quot;, &quot;protocolo&quot;, &quot;sensor&quot;)
+
+ev02_evid_cov &lt;- ev02_evidencias %&gt;%
+  left_join(cubrir(ev02_evidencias), by = c(&quot;id_alerta&quot;, &quot;id_registro&quot;))
+per02_evid_cov &lt;- per02_evidencias %&gt;%
+  left_join(cubrir(per02_evidencias), by = c(&quot;id_alerta&quot;, &quot;id_registro&quot;))
+
+# Una fila por registro y alerta (comprobación: sin duplicados)
+stopifnot(!anyDuplicated(ev02_evid_cov[c(&quot;id_alerta&quot;, &quot;id_registro&quot;)]),
+          !anyDuplicated(per02_evid_cov[c(&quot;id_alerta&quot;, &quot;id_registro&quot;)]))</code></pre>
+</div>
+<div id="resumen-de-cobertura-por-caso" class="section level2">
+<h2>Resumen de cobertura por caso</h2>
+<pre class="r"><code>resumen_cov &lt;- function(evid_cov) {
+  evid_cov %&gt;%
+    group_by(id_alerta, ip_origen, ip_destino) %&gt;%
+    summarise(registros = n(),
+              cubiertos = sum(cubierto == &quot;SI&quot;),
+              sin_cobertura = sum(cubierto == &quot;NO&quot;),
+              autorizaciones = paste(sort(unique(na.omit(unlist(strsplit(autorizaciones_aplicables, &quot;;&quot;))))), collapse = &quot;;&quot;),
+              .groups = &quot;drop&quot;) %&gt;%
+    mutate(cobertura = case_when(sin_cobertura == 0 ~ &quot;Total&quot;,
+                                 cubiertos == 0 ~ &quot;Ausencia documentada&quot;,
+                                 TRUE ~ &quot;Parcial&quot;))
+}
+
+res_ev  &lt;- resumen_cov(ev02_evid_cov)
+res_per &lt;- resumen_cov(per02_evid_cov)
+
+# Contexto del inventario (función de origen y destino, criticidad del destino)
+contexto &lt;- function(res) {
+  res %&gt;%
+    left_join(inventario %&gt;% select(ip, origen_nombre = nombre_equipo, origen_rol = rol), by = c(&quot;ip_origen&quot; = &quot;ip&quot;)) %&gt;%
+    left_join(inventario %&gt;% select(ip, destino_nombre = nombre_equipo, destino_rol = rol, destino_criticidad = criticidad), by = c(&quot;ip_destino&quot; = &quot;ip&quot;)) %&gt;%
+    mutate(destino_nombre = coalesce(destino_nombre, &quot;No inventariado (externo ficticio)&quot;))
+}
+kable(contexto(res_ev))</code></pre>
+<table>
+<colgroup>
+<col width="5%" />
+<col width="5%" />
+<col width="5%" />
+<col width="5%" />
+<col width="5%" />
+<col width="7%" />
+<col width="8%" />
+<col width="11%" />
+<col width="7%" />
+<col width="10%" />
+<col width="7%" />
+<col width="9%" />
+<col width="10%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th align="left">id_alerta</th>
+<th align="left">ip_origen</th>
+<th align="left">ip_destino</th>
+<th align="right">registros</th>
+<th align="right">cubiertos</th>
+<th align="right">sin_cobertura</th>
+<th align="left">autorizaciones</th>
+<th align="left">cobertura</th>
+<th align="left">origen_nombre</th>
+<th align="left">origen_rol</th>
+<th align="left">destino_nombre</th>
+<th align="left">destino_rol</th>
+<th align="left">destino_criticidad</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td align="left">EV02-A01</td>
+<td align="left">10.40.1.20</td>
+<td align="left">10.40.2.10</td>
+<td align="right">24</td>
+<td align="right">24</td>
+<td align="right">0</td>
+<td align="left">MNT-101;MNT-102</td>
+<td align="left">Total</td>
+<td align="left">SCAN-01</td>
+<td align="left">revision_tecnica</td>
+<td align="left">SRV-WEB</td>
+<td align="left">servidor_web</td>
+<td align="left">alta</td>
+</tr>
+<tr class="even">
+<td align="left">EV02-A02</td>
+<td align="left">10.40.1.21</td>
+<td align="left">10.40.2.20</td>
+<td align="right">24</td>
+<td align="right">12</td>
+<td align="right">12</td>
+<td align="left">MNT-201</td>
+<td align="left">Parcial</td>
+<td align="left">SOPORTE-01</td>
+<td align="left">soporte</td>
+<td align="left">SRV-ERP</td>
+<td align="left">servidor_gestion</td>
+<td align="left">alta</td>
+</tr>
+<tr class="odd">
+<td align="left">EV02-A03</td>
+<td align="left">10.40.1.11</td>
+<td align="left">10.40.2.30</td>
+<td align="right">24</td>
+<td align="right">0</td>
+<td align="right">24</td>
+<td align="left"></td>
+<td align="left">Ausencia documentada</td>
+<td align="left">PC-CONTAB-02</td>
+<td align="left">puesto_contabilidad</td>
+<td align="left">SRV-ARCHIVOS</td>
+<td align="left">servidor_archivos</td>
+<td align="left">media</td>
+</tr>
+</tbody>
+</table>
+<pre class="r"><code>kable(contexto(res_per))</code></pre>
+<table>
+<colgroup>
+<col width="4%" />
+<col width="5%" />
+<col width="6%" />
+<col width="4%" />
+<col width="4%" />
+<col width="6%" />
+<col width="7%" />
+<col width="10%" />
+<col width="6%" />
+<col width="9%" />
+<col width="16%" />
+<col width="8%" />
+<col width="9%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th align="left">id_alerta</th>
+<th align="left">ip_origen</th>
+<th align="left">ip_destino</th>
+<th align="right">registros</th>
+<th align="right">cubiertos</th>
+<th align="right">sin_cobertura</th>
+<th align="left">autorizaciones</th>
+<th align="left">cobertura</th>
+<th align="left">origen_nombre</th>
+<th align="left">origen_rol</th>
+<th align="left">destino_nombre</th>
+<th align="left">destino_rol</th>
+<th align="left">destino_criticidad</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td align="left">PER02-A01</td>
+<td align="left">10.40.1.30</td>
+<td align="left">203.0.113.80</td>
+<td align="right">12</td>
+<td align="right">12</td>
+<td align="right">0</td>
+<td align="left">MNT-401</td>
+<td align="left">Total</td>
+<td align="left">MON-01</td>
+<td align="left">monitorizacion</td>
+<td align="left">No inventariado (externo ficticio)</td>
+<td align="left">NA</td>
+<td align="left">NA</td>
+</tr>
+<tr class="even">
+<td align="left">PER02-A02</td>
+<td align="left">10.40.1.31</td>
+<td align="left">198.51.100.90</td>
+<td align="right">10</td>
+<td align="right">0</td>
+<td align="right">10</td>
+<td align="left"></td>
+<td align="left">Ausencia documentada</td>
+<td align="left">PC-VENTAS-01</td>
+<td align="left">puesto_ventas</td>
+<td align="left">No inventariado (externo ficticio)</td>
+<td align="left">NA</td>
+<td align="left">NA</td>
+</tr>
+<tr class="odd">
+<td align="left">PER02-A03</td>
+<td align="left">10.40.1.32</td>
+<td align="left">10.40.2.30</td>
+<td align="right">10</td>
+<td align="right">10</td>
+<td align="right">0</td>
+<td align="left">MNT-402</td>
+<td align="left">Total</td>
+<td align="left">COPIAS-01</td>
+<td align="left">copias_programadas</td>
+<td align="left">SRV-ARCHIVOS</td>
+<td align="left">servidor_archivos</td>
+<td align="left">media</td>
+</tr>
+</tbody>
+</table>
+<p>Resumen de la cobertura por caso:</p>
+<table style="width:100%;">
+<colgroup>
+<col width="14%" />
+<col width="14%" />
+<col width="14%" />
+<col width="14%" />
+<col width="14%" />
+<col width="14%" />
+<col width="14%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Alerta</th>
+<th>Caso</th>
+<th>Registros</th>
+<th>Cubiertos</th>
+<th>Sin cobertura</th>
+<th>Autorizaciones</th>
+<th>Cobertura</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>EV02-A01</td>
+<td>SCAN-01 → SRV-WEB (alta), puertos 2000-2023</td>
+<td>24</td>
+<td>24</td>
+<td>0</td>
+<td>MNT-101, MNT-102</td>
+<td>Total</td>
+</tr>
+<tr class="even">
+<td>EV02-A02</td>
+<td>SOPORTE-01 → SRV-ERP (alta), puertos 3000-3023</td>
+<td>24</td>
+<td>12</td>
+<td>12</td>
+<td>MNT-201</td>
+<td>Parcial (la autorización solo cubre 3000-3011)</td>
+</tr>
+<tr class="odd">
+<td>EV02-A03</td>
+<td>PC-CONTAB-02 → SRV-ARCHIVOS (media), puertos 4000-4023</td>
+<td>24</td>
+<td>0</td>
+<td>24</td>
+<td>ninguna aplicable (MNT-301 termina a las 08:10 y la alerta es a las
+08:40)</td>
+<td>Ausencia documentada</td>
+</tr>
+<tr class="even">
+<td>PER02-A01</td>
+<td>MON-01 → 203.0.113.80:443</td>
+<td>12</td>
+<td>12</td>
+<td>0</td>
+<td>MNT-401</td>
+<td>Total</td>
+</tr>
+<tr class="odd">
+<td>PER02-A02</td>
+<td>PC-VENTAS-01 → 198.51.100.90:8443</td>
+<td>10</td>
+<td>0</td>
+<td>10</td>
+<td>ninguna</td>
+<td>Ausencia documentada</td>
+</tr>
+<tr class="even">
+<td>PER02-A03</td>
+<td>COPIAS-01 → SRV-ARCHIVOS:445</td>
+<td>10</td>
+<td>10</td>
+<td>0</td>
+<td>MNT-402</td>
+<td>Total</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div id="comprobaciones-adicionales-casos-que-requieren-continuar" class="section level2">
+<h2>Comprobaciones adicionales (casos que requieren continuar)</h2>
+<ul>
+<li><strong>EV02-A02 (parcial):</strong> (1) pedir al equipo de
+operaciones si existe una ampliación de MNT-201 al rango 3012-3023; (2)
+revisar en SRV-ERP los registros de aplicación y firewall de 08:25 para
+ver si hubo respuestas a esos puertos.</li>
+<li><strong>EV02-A03 (sin cobertura):</strong> (1) consultar con el
+responsable de PC-CONTAB-02 y de operaciones si la revisión de MNT-301
+se repitió fuera de su horario; (2) revisar procesos y usuario activos
+en PC-CONTAB-02 a las 08:40 (EDR/logs del equipo).</li>
+<li><strong>PER02-A02 (sin cobertura):</strong> (1) identificar el
+proceso o la aplicación de PC-VENTAS-01 que contacta cada 180 s a
+198.51.100.90:8443 (EDR, proxy, DNS); (2) consultar reputación e
+historial de ese destino externo y comprobar si hay otros equipos que lo
+contacten.</li>
+</ul>
+</div>
+</div>
+<div id="comunicación-de-hallazgos" class="section level1">
+<h1>3.5 Comunicación de hallazgos</h1>
+<p>En todos los casos distinguimos tres planos: lo que <strong>se
+observa</strong> (SYN iniciales), lo que <strong>se interpreta</strong>
+(patrón y contexto) y lo que <strong>no puede saberse</strong> con estos
+datos (qué proceso lo generó, si hubo respuesta o conexión establecida).
+Una autorización que coincide permite hablar de actividad compatible con
+una tarea prevista, no identifica el proceso que la ejecutó; y la
+periodicidad indica posible automatización, no mando y control.</p>
+<div id="ev02-a01-scan-01-srv-web-cobertura-total" class="section level2">
+<h2>EV02-A01: SCAN-01 → SRV-WEB (cobertura total)</h2>
+<ul>
+<li><strong>Observación verificable.</strong> Entre las 08:10:02.000 y
+las 08:10:15.800 UTC, SCAN-01 (10.40.1.20) envió 24 SYN a 24 puertos
+distintos y consecutivos (2000-2023) de SRV-WEB (10.40.2.10, criticidad
+alta). Evidencias: R00050-R00054 y R00056-R00074.</li>
+<li><strong>Interpretación.</strong> Es el patrón que busca EV-02
+(muchos puertos de un mismo destino en pocos segundos). El contexto lo
+hace compatible con una tarea prevista: el origen tiene rol de revisión
+técnica y MNT-101 (puertos 2000-2011) y MNT-102 (puertos 2012-2023)
+autorizan ese origen, destino, protocolo y horario (08:10-08:11 UTC).
+Los 24 registros quedan cubiertos (12 por MNT-101 y 12 por
+MNT-102).</li>
+<li><strong>Decisión provisional.</strong> Puede explicarse con la
+información disponible: actividad compatible con la revisión técnica
+autorizada.</li>
+<li><strong>Pendiente.</strong> Los datos no demuestran que fuera la
+herramienta de revisión la que lo originó, ni que los puertos
+respondieran. Basta con que operaciones confirme la ejecución de la
+tarea, sin necesidad de ampliar la investigación.</li>
+</ul>
+</div>
+<div id="ev02-a02-soporte-01-srv-erp-cobertura-parcial" class="section level2">
+<h2>EV02-A02: SOPORTE-01 → SRV-ERP (cobertura parcial)</h2>
+<ul>
+<li><strong>Observación verificable.</strong> Entre las 08:25:02.000 y
+las 08:25:13.500 UTC, SOPORTE-01 (10.40.1.21) envió 24 SYN a los puertos
+3000-3023 de SRV-ERP (10.40.2.20, criticidad alta). Evidencias:
+R00139-R00140, R00142-R00147 y R00149-R00164.</li>
+<li><strong>Interpretación.</strong> MNT-201 (prueba acotada de
+conectividad, 08:25-08:26 UTC) solo autoriza los puertos 3000-3011.
+Quedan cubiertos 12 registros (R00139-R00140, R00142-R00147 y
+R00149-R00152) y 12 sin cobertura documentada (R00153-R00164, puertos
+3012-3023). El patrón es el mismo de un barrido de 24 puertos, y la
+autorización solo explica la primera mitad. Puede ser una prueba que
+superó su alcance, o una ampliación no registrada, pero los datos no
+permiten decidir cuál.</li>
+<li><strong>Decisión provisional.</strong> Requiere continuar la
+investigación: la mitad de la actividad no está respaldada y el destino
+es crítico.</li>
+<li><strong>Pendiente.</strong> (1) Preguntar a operaciones si existe
+una ampliación de MNT-201 hasta el puerto 3023. (2) Revisar en SRV-ERP
+los registros de firewall y aplicación de las 08:25 UTC para ver si esos
+puertos respondieron.</li>
+</ul>
+</div>
+<div id="ev02-a03-pc-contab-02-srv-archivos-sin-cobertura-documentada" class="section level2">
+<h2>EV02-A03: PC-CONTAB-02 → SRV-ARCHIVOS (sin cobertura
+documentada)</h2>
+<ul>
+<li><strong>Observación verificable.</strong> Entre las 08:40:01.000 y
+las 08:40:14.800 UTC, PC-CONTAB-02 (10.40.1.11) envió 24 SYN a los
+puertos 4000-4023 de SRV-ARCHIVOS (10.40.2.30, criticidad media).
+Evidencias: R00217-R00240.</li>
+<li><strong>Interpretación.</strong> Ninguno de los 24 registros está
+cubierto. MNT-301 coincide en origen, destino, protocolo y rango de
+puertos (4000-4023), pero solo vale de 08:00 a 08:10 UTC y esta
+actividad ocurre a las 08:40, así que no aplica. Además el origen es un
+puesto de contabilidad, no un equipo de revisión técnica. La
+coincidencia exacta con una autorización caducada es una pista (¿se
+repitió la revisión fuera de hora?), pero no prueba nada.</li>
+<li><strong>Decisión provisional.</strong> Requiere continuar la
+investigación. No se confirma un ataque: falta contexto, no hay
+evidencia de conexión establecida.</li>
+<li><strong>Pendiente.</strong> (1) Consultar con el responsable del
+equipo y con operaciones si la revisión de MNT-301 se repitió fuera del
+horario autorizado. (2) Revisar procesos y usuario activos en
+PC-CONTAB-02 a las 08:40 UTC (EDR o logs locales).</li>
+</ul>
+</div>
+<div id="per02-a01-mon-01-203.0.113.80443-cobertura-total" class="section level2">
+<h2>PER02-A01: MON-01 → 203.0.113.80:443 (cobertura total)</h2>
+<ul>
+<li><strong>Observación verificable.</strong> Entre las 09:00:00 y las
+09:22:00 UTC, MON-01 (10.40.1.30, monitorización) inició 12 contactos al
+puerto 443 de 203.0.113.80, un destino externo ficticio no inventariado,
+con intervalos de exactamente 120 s (CV = 0). Evidencias: R00349,
+R00356, R00369, R00382, R00396, R00407, R00422, R00425, R00432, R00442,
+R00452 y R00463.</li>
+<li><strong>Interpretación.</strong> La regularidad sugiere un proceso
+automático. MNT-401 (comprobación periódica de disponibilidad,
+08:55-09:30 UTC, puerto 443) cubre los 12 registros y el rol del origen
+es coherente.</li>
+<li><strong>Decisión provisional.</strong> Puede explicarse con la
+información disponible: contactos periódicos compatibles con la
+comprobación de disponibilidad autorizada.</li>
+<li><strong>Pendiente.</strong> No se identifica el proceso concreto ni
+se observa respuesta; si se quisiera cerrar, bastaría con confirmar con
+operaciones que MON-01 ejecuta esa comprobación.</li>
+</ul>
+</div>
+<div id="per02-a02-pc-ventas-01-198.51.100.908443-sin-cobertura-documentada" class="section level2">
+<h2>PER02-A02: PC-VENTAS-01 → 198.51.100.90:8443 (sin cobertura
+documentada)</h2>
+<ul>
+<li><strong>Observación verificable.</strong> Entre las 09:05:00 y las
+09:32:00 UTC, PC-VENTAS-01 (10.40.1.31, puesto de ventas) inició 10
+contactos al puerto 8443 de 198.51.100.90, destino externo ficticio no
+inventariado, a intervalos de exactamente 180 s (CV = 0). Evidencias:
+R00376, R00397, R00414, R00426, R00436, R00453, R00468, R00486, R00492 y
+R00501.</li>
+<li><strong>Interpretación.</strong> Una periodicidad perfecta en un
+puesto de usuario hacia un destino externo sin inventariar y sin
+autorización es el caso que más justifica una revisión. Aun así la
+regularidad solo indica automatización: puede ser una aplicación
+legítima (actualización, sincronización, agente corporativo) y estos
+datos no incluyen respuestas, DNS ni contenido, por lo que <strong>no se
+puede afirmar comunicación de mando y control</strong>.</li>
+<li><strong>Decisión provisional.</strong> Requiere continuar la
+investigación.</li>
+<li><strong>Pendiente.</strong> (1) Identificar el proceso o aplicación
+de PC-VENTAS-01 que contacta cada 180 s ese destino (EDR, proxy, DNS).
+(2) Consultar la reputación e historial de 198.51.100.90 y comprobar si
+otros equipos lo contactan.</li>
+</ul>
+</div>
+<div id="per02-a03-copias-01-srv-archivos445-cobertura-total" class="section level2">
+<h2>PER02-A03: COPIAS-01 → SRV-ARCHIVOS:445 (cobertura total)</h2>
+<ul>
+<li><strong>Observación verificable.</strong> Entre las 09:10:00 y las
+09:28:01 UTC, COPIAS-01 (10.40.1.32, copias programadas, criticidad
+alta) inició 10 contactos al puerto 445 de SRV-ARCHIVOS, con intervalos
+de entre 117 y 124 s (media 120,1 s, CV = 0,021). Evidencias: R00408,
+R00421, R00427, R00431, R00443, R00454, R00462, R00472, R00487 y
+R00490.</li>
+<li><strong>Interpretación.</strong> El patrón es casi periódico, con
+una pequeña variación. MNT-402 (verificación de acceso al servidor de
+archivos, 09:05-09:35 UTC, puerto 445) cubre los 10 registros y el rol
+del origen encaja.</li>
+<li><strong>Decisión provisional.</strong> Puede explicarse con la
+información disponible: contactos periódicos compatibles con la
+verificación autorizada.</li>
+<li><strong>Pendiente.</strong> No se identifica el proceso; sin
+respuestas ni datos de aplicación no se puede asegurar que fuera la
+tarea de copia.</li>
+</ul>
+</div>
+<div id="observación-adicional-contactos-en-el-límite-de-ventana-sin-alerta" class="section level2">
+<h2>Observación adicional: contactos en el límite de ventana (sin
+alerta)</h2>
+<p>PC-CONTAB-01 (10.40.1.10) contactó 24 puertos consecutivos
+(5000-5023) de SRV-PRUEBAS (10.40.2.40, criticidad baja) entre las
+08:50:15.000 y las 08:50:26.500 UTC, a un ritmo de un puerto cada 0,5 s
+(R00287-R00310). EV-02 no lo señala porque el límite de ventana de las
+08:50:20 lo reparte en 10 y 14 puertos. No es una alerta de la regla,
+pero el patrón es el mismo que los tres casos anteriores y conviene
+verificarlo: no consta ninguna autorización para ese origen y destino,
+aunque el destino es un servidor de pruebas de criticidad baja.</p>
+</div>
+<div id="recomendaciones" class="section level2">
+<h2>Recomendaciones</h2>
+<ol style="list-style-type: decimal">
+<li>Resolver primero los tres casos abiertos por orden de criticidad del
+destino: EV02-A02 (SRV-ERP, criticidad alta), PER02-A02 (destino externo
+sin inventariar) y EV02-A03.</li>
+<li>Registrar las autorizaciones con su alcance exacto (puertos y
+horario) y vincular el responsable, para poder cerrar casos parciales
+como EV02-A02.</li>
+<li>Complementar EV-02 con ventanas deslizantes, o ejecutarla con un
+desfase de 10 s, para no perder patrones que cruzan el límite de una
+ventana fija, como el de las 08:50.</li>
+<li>Añadir a la captura respuestas TCP, DNS y datos de proceso para
+poder distinguir intentos de conexiones establecidas.</li>
+</ol>
+<pre class="r"><code>bind_rows(ev02_evid_cov, per02_evid_cov) %&gt;%
+  count(id_alerta, cubierto) %&gt;%
+  ggplot(aes(x = id_alerta, y = n, fill = cubierto)) +
+  geom_col() +
+  scale_fill_manual(values = c(SI = &quot;steelblue&quot;, NO = &quot;firebrick&quot;), name = &quot;Cubierto&quot;) +
+  labs(x = NULL, y = &quot;Registros&quot;, title = &quot;Cobertura documentada por alerta&quot;) +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))</code></pre>
+<p><img role="img" aria-label src="data:image/png;base64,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" alt width="672" /></p>
+<p>El gráfico resume cuántos registros de cada alerta tienen cobertura;
+destaca EV02-A02 (parcial), EV02-A03 y PER02-A02 (sin cobertura) como
+los casos que requieren seguimiento.</p>
+</div>
+</div>
+<div id="exportación-de-resultados" class="section level1">
+<h1>Exportación de resultados</h1>
+<pre class="r"><code># PER02.csv
+per02_alertas %&gt;%
+  transmute(id_alerta, regla, ip_origen, ip_destino, puerto_destino, protocolo,
+            n_registros, media_s, mediana_s, min_s, max_s, sd_s, cv,
+            primera_obs = formato_iso(primera_obs), ultima_obs = formato_iso(ultima_obs),
+            id_registros) %&gt;%
+  write_csv(file.path(dir_resultados, &quot;PER02.csv&quot;), na = &quot;NA&quot;)
+
+# Evidencias_EV02s.csv y Evidencias_PER02.csv
+exportar_evid &lt;- function(evid_cov, ruta) {
+  evid_cov %&gt;%
+    mutate(fecha_hora = formato_iso(fecha_hora)) %&gt;%
+    select(id_alerta, all_of(campos_orig), cubierto, autorizaciones_aplicables) %&gt;%
+    write_csv(ruta, na = &quot;NA&quot;)
+}
+exportar_evid(ev02_evid_cov,  file.path(dir_resultados, &quot;Evidencias_EV02s.csv&quot;))
+exportar_evid(per02_evid_cov, file.path(dir_resultados, &quot;Evidencias_PER02.csv&quot;))
+
+list.files(dir_resultados)   # deben aparecer los 4 CSV solicitados + 2 intermedios</code></pre>
+<pre><code>## [1] &quot;EV02_20s.csv&quot;                  &quot;Evidencias_EV02s.csv&quot;         
+## [3] &quot;Evidencias_PER02.csv&quot;          &quot;PER02.csv&quot;                    
+## [5] &quot;resumen_actividad_destino.csv&quot; &quot;resumen_actividad_origen.csv&quot;</code></pre>
 </div>
 
 
